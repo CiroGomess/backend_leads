@@ -299,8 +299,26 @@ def send_text(base_url: str, apikey: str, instance: str, phone: str, text: str) 
         if code in (200, 201):
             return {"ok": True, "phone": number, "message": "Enviada com sucesso."}
         detail = ""
+        raw_str = ""
         if isinstance(data, dict):
-            detail = str(data.get("message") or data.get("error") or data.get("raw") or "")[:140]
+            raw_str = json.dumps(data, ensure_ascii=False)
+            resp_obj = data.get("response")
+            if isinstance(resp_obj, dict) and isinstance(resp_obj.get("message"), list):
+                first = resp_obj["message"][0] if resp_obj["message"] else {}
+                if isinstance(first, dict) and first.get("exists") is False:
+                    return {
+                        "ok": False,
+                        "phone": number,
+                        "message": "Este número não possui WhatsApp ativo (telefone fixo ou não cadastrado).",
+                    }
+            if '"exists": false' in raw_str.lower() or "not exists" in raw_str.lower():
+                return {
+                    "ok": False,
+                    "phone": number,
+                    "message": "Este número não possui WhatsApp ativo (telefone fixo ou não cadastrado).",
+                }
+            msg_val = data.get("message") or data.get("error") or data.get("raw") or ""
+            detail = (", ".join(str(x) for x in msg_val) if isinstance(msg_val, list) else str(msg_val))[:200]
         return {"ok": False, "phone": number, "message": f"Falha no envio (HTTP {code}){': ' + detail if detail else ''}."}
     except Exception as e:
         return {"ok": False, "phone": number, "message": f"Erro de conexão: {_err_detail(e)}"}
