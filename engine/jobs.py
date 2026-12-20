@@ -368,6 +368,20 @@ class Store:
                 "instance_name TEXT NOT NULL, "
                 "updated_at TEXT NOT NULL DEFAULT '')"
             )
+            self.db.execute(
+                "CREATE TABLE IF NOT EXISTS whatsapp_messages ("
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                "owner_user TEXT NOT NULL DEFAULT '', "
+                "instance_name TEXT NOT NULL DEFAULT '', "
+                "phone_digits TEXT NOT NULL, "
+                "msg_id TEXT NOT NULL, "
+                "from_me INTEGER NOT NULL DEFAULT 0, "
+                "push_name TEXT NOT NULL DEFAULT '', "
+                "text TEXT NOT NULL DEFAULT '', "
+                "timestamp INTEGER NOT NULL DEFAULT 0, "
+                "UNIQUE(owner_user, msg_id))"
+            )
+            self.db.execute("CREATE INDEX IF NOT EXISTS idx_wa_msg_owner ON whatsapp_messages (owner_user, phone_digits)")
         if self.pg and getattr(self.pg, "connected", False):
             self.hydrate_from_postgres()
 
@@ -407,6 +421,7 @@ class Store:
         pg_leads = self.pg.fetch_leads()
         pg_dispatches = self.pg.fetch_whatsapp_dispatches()
         pg_instances = self.pg.fetch_whatsapp_instances()
+        pg_messages = self.pg.fetch_whatsapp_messages()
 
         leads_by_job = {}
         for l in pg_leads:
@@ -452,6 +467,14 @@ class Store:
                     "INSERT INTO whatsapp_instances (owner_user, instance_name, updated_at) VALUES (?, ?, ?) "
                     "ON CONFLICT(owner_user) DO UPDATE SET instance_name=excluded.instance_name, updated_at=excluded.updated_at",
                     (inst["owner_user"], inst["instance_name"], inst["updated_at"] or utc_now()),
+                )
+            for m in pg_messages:
+                self.db.execute(
+                    "INSERT INTO whatsapp_messages (owner_user, instance_name, phone_digits, msg_id, from_me, push_name, text, timestamp) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+                    "ON CONFLICT(owner_user, msg_id) DO UPDATE SET text=excluded.text, timestamp=MAX(whatsapp_messages.timestamp, excluded.timestamp)",
+                    (m["owner_user"], m["instance_name"], m["phone_digits"], m["msg_id"],
+                     1 if m["from_me"] else 0, m["push_name"], m["text"], int(m["timestamp"] or 0)),
                 )
             for j in pg_jobs:
                 j_leads = leads_by_job.get(j["id"], [])
@@ -864,6 +887,73 @@ class Store:
             )
         if self.pg:
             self.pg.delete_whatsapp_instance(owner)
+
+    def find_owner_by_instance(self, instance_name):
+        inst = (instance_name or "").strip()
+        if not inst:
+            return ""
+        with self.lock:
+            r = self.db.execute(
+                "SELECT owner_user FROM whatsapp_instances WHERE instance_name = ? COLLATE NOCASE",
+                (inst,),
+            ).fetchone()
+        return r[0] if r else ""
+
+    def save_whatsapp_message(self, owner_user, instance_name, phone_digits, msg_id, from_me, push_name, text, timestamp):
+        owner = (owner_user or "").strip().lower()
+        if not (phone_digits and msg_id and (text or "").strip()):
+            return None
+        ts = int(timestamp or time.time())
+        clean_text = str(text).strip()[:4000]
+        with self.lock, self.db:
+            self.db.execute(
+                "INSERT INTO whatsapp_messages (owner_user, instance_name, phone_digits, msg_id, from_me, push_name, text, timestamp) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(owner_user, msg_id) DO UPDATE SET text=excluded.text, timestamp=MAX(whatsapp_messages.timestamp, excluded.timestamp)",
+                (owner, (instance_name or "")[:64], phone_digits[:32], msg_id[:140],
+                 1 if from_me else 0, (push_name or "")[:160], clean_text, ts),
+            )
+        if self.pg:
+            self.pg.sync_whatsapp_message(owner, instance_name or "", phone_digits, msg_id, bool(from_me), push_name or "", clean_text, ts)
+        return {"id": msg_id, "from_me": bool(from_me), "text": clean_text, "timestamp": ts, "push_name": push_name or ""}
+
+    def list_whatsapp_messages(self, owner_user, phone_variants):
+        owner = (owner_user or "").strip().lower()
+        variants = [v for v in (phone_variants or []) if v]
+        if not variants:
+            return []
+        placeholders = ",".join("?" for _ in variants)
+        with self.lock:
+            rows = self.db.execute(
+                f"SELECT msg_id, from_me, text, timestamp, push_name FROM whatsapp_messages "
+                f"WHERE owner_user = ? COLLATE NOCASE AND phone_digits IN ({placeholders}) "
+                f"ORDER BY timestamp ASC, id ASC",
+                [owner] + variants,
+            ).fetchall()
+        return [
+            {"id": r[0], "from_me": bool(r[1]), "text": r[2], "timestamp": int(r[3] or 0), "push_name": r[4] or ""}
+            for r in rows
+        ]
+
+    def list_whatsapp_message_summaries(self, owner_user):
+        """Última mensagem de cada telefone salvo via webhook/envio para o usuário."""
+        owner = (owner_user or "").strip().lower()
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT phone_digits, from_me, text, timestamp, push_name FROM whatsapp_messages "
+                "WHERE owner_user = ? COLLATE NOCASE ORDER BY timestamp ASC, id ASC",
+                (owner,),
+            ).fetchall()
+        out = {}
+        for r in rows:
+            out[r[0]] = {
+                "phone_digits": r[0],
+                "last_from_me": bool(r[1]),
+                "last_message": r[2],
+                "timestamp": int(r[3] or 0),
+                "push_name": r[4] or "",
+            }
+        return out
 
 
 def public(job):

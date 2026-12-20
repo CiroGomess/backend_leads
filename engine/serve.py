@@ -91,6 +91,7 @@ def _as_bool(v, default=False):
 SESSION_COOKIE = "web_screpar_session"
 SESSION_TTL = 180 * 86400  # 6 meses (180 dias)
 _login_attempts, _login_lock = {}, threading.Lock()
+_webhook_registered, _webhook_lock = set(), threading.Lock()
 USER_PATH = re.compile(r"^/api/v1/users/([0-9a-f-]{36})(/toggle)?$")
 MAX_BODY = 1 << 20
 LOCAL = r"(localhost|127\.0\.0\.1|\[::1\])"
@@ -1187,7 +1188,7 @@ class Handler(BaseHTTPRequestHandler):
     def guard(self):
         """Host (DNS rebinding) and Origin (cross-site posts) checks, plus session login and optional API key."""
         path = self.path.split("?")[0]
-        if path == "/healthz":
+        if path in ("/healthz", "/api/v1/whatsapp/webhook"):
             return True
         host = self.headers.get("Host", "")
         web_mode = getattr(self.server, "web_mode", False)
@@ -1254,6 +1255,25 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, RecursionError):  # bad JSON, bad UTF-8, or nested too deep to parse
             self.fail(400, "the body is not valid JSON")
             return _REPLIED
+
+    def evo_webhook_url(self):
+        burl = (getattr(self.server, "backend_url", "") or "").strip().rstrip("/")
+        if burl.startswith("https://"):
+            return f"{burl}/api/v1/whatsapp/webhook"
+        return ""
+
+    def ensure_evo_webhook(self, url, key, inst):
+        wh = self.evo_webhook_url()
+        if not (url and key and inst and wh):
+            return
+        cache_k = f"{inst}|{wh}"
+        with _webhook_lock:
+            if cache_k in _webhook_registered:
+                return
+        if evolution.set_webhook(url, key, inst, wh):
+            with _webhook_lock:
+                _webhook_registered.add(cache_k)
+            log(f"Webhook Evolution API ativado para {inst} -> {wh}")
 
     def evo_config(self, body=None, create_if_missing=False):
         sess = self.current_session() or {"username": "local"}
@@ -1360,9 +1380,36 @@ class Handler(BaseHTTPRequestHandler):
             owner = sess["username"] if sess else "local"
             url, key, inst = self.evo_config()
             st = evolution.get_status(url, key, inst) if (url and key and inst) else {"conectado": False}
+            if st.get("conectado"):
+                threading.Thread(target=self.ensure_evo_webhook, args=(url, key, inst), daemon=True).start()
             sent_map = self.server.store.list_whatsapp_sent(owner)
+            db_summaries = self.server.store.list_whatsapp_message_summaries(owner)
             evo_chats = evolution.find_chats(url, key, inst) if st.get("conectado") else []
             merged = {}
+
+            def _get_or_init(digits, default_name="", is_lead=False, job_id=""):
+                ckey = evolution.canonical_phone_key(digits)
+                if ckey not in merged:
+                    merged[ckey] = {
+                        "phone_digits": digits,
+                        "phone_display": evolution.format_phone_br(digits),
+                        "name": default_name or evolution.format_phone_br(digits),
+                        "is_lead": is_lead,
+                        "job_id": job_id,
+                        "last_message": "",
+                        "last_from_me": True,
+                        "timestamp": 0,
+                        "unread_count": 0,
+                    }
+                else:
+                    if is_lead:
+                        merged[ckey]["is_lead"] = True
+                        if job_id:
+                            merged[ckey]["job_id"] = job_id
+                    if default_name and (not merged[ckey]["name"] or merged[ckey]["name"] == merged[ckey]["phone_display"]):
+                        merged[ckey]["name"] = default_name
+                return merged[ckey]
+
             for digits, rec in sent_map.items():
                 ts = 0
                 try:
@@ -1370,46 +1417,35 @@ class Handler(BaseHTTPRequestHandler):
                         ts = int(jobs.datetime.fromisoformat(rec["sent_at"].replace("Z", "+00:00")).timestamp())
                 except Exception:
                     ts = 0
-                merged[digits] = {
-                    "phone_digits": digits,
-                    "phone_display": evolution.format_phone_br(digits),
-                    "name": rec.get("lead_title") or evolution.format_phone_br(digits),
-                    "is_lead": True,
-                    "job_id": rec.get("job_id") or "",
-                    "last_message": rec.get("message") or "",
-                    "last_from_me": True,
-                    "timestamp": ts,
-                    "unread_count": 0,
-                }
+                item = _get_or_init(digits, rec.get("lead_title") or "", is_lead=True, job_id=rec.get("job_id") or "")
+                if ts >= item["timestamp"] and rec.get("message"):
+                    item["last_message"] = rec["message"]
+                    item["last_from_me"] = True
+                    item["timestamp"] = ts
+
+            for digits, sm in db_summaries.items():
+                item = _get_or_init(digits, sm.get("push_name") or "")
+                if sm.get("timestamp", 0) >= item["timestamp"] and sm.get("last_message"):
+                    item["last_message"] = sm["last_message"]
+                    item["last_from_me"] = bool(sm.get("last_from_me"))
+                    item["timestamp"] = int(sm["timestamp"])
+
             for c in evo_chats:
                 d = c["phone_digits"]
-                if d in merged:
-                    item = merged[d]
-                    if c.get("timestamp", 0) >= item["timestamp"] and c.get("last_message"):
-                        item["last_message"] = c["last_message"]
-                        item["last_from_me"] = bool(c.get("last_from_me"))
-                        item["timestamp"] = c["timestamp"]
-                    elif c.get("timestamp", 0) > item["timestamp"]:
-                        item["timestamp"] = c["timestamp"]
-                    item["unread_count"] = int(c.get("unread_count") or 0)
-                    if not item["name"] or item["name"] == item["phone_display"]:
-                        item["name"] = c.get("name") or item["phone_display"]
-                else:
-                    merged[d] = {
-                        "phone_digits": d,
-                        "phone_display": evolution.format_phone_br(d),
-                        "name": c.get("name") or evolution.format_phone_br(d),
-                        "is_lead": False,
-                        "job_id": "",
-                        "last_message": c.get("last_message") or "",
-                        "last_from_me": bool(c.get("last_from_me")),
-                        "timestamp": int(c.get("timestamp") or 0),
-                        "unread_count": int(c.get("unread_count") or 0),
-                    }
+                item = _get_or_init(d, c.get("name") or "")
+                if c.get("timestamp", 0) >= item["timestamp"] and c.get("last_message"):
+                    item["last_message"] = c["last_message"]
+                    item["last_from_me"] = bool(c.get("last_from_me"))
+                    item["timestamp"] = int(c["timestamp"])
+                elif c.get("timestamp", 0) > item["timestamp"]:
+                    item["timestamp"] = int(c["timestamp"])
+                item["unread_count"] = max(item["unread_count"], int(c.get("unread_count") or 0))
+
             chat_list = sorted(merged.values(), key=lambda x: x["timestamp"], reverse=True)
             return self.reply(200, {
                 "connected": bool(st.get("conectado")),
                 "instance": inst,
+                "webhook_url": self.evo_webhook_url(),
                 "chats": chat_list,
             })
         if path == "/api/v1/whatsapp/messages":
@@ -1420,10 +1456,23 @@ class Handler(BaseHTTPRequestHandler):
             digits = evolution.normalize_whatsapp_number(raw_phone)
             if not digits:
                 return self.fail(400, "Informe o telefone para carregar as mensagens.")
+            variants = evolution.phone_variants_br(digits)
             url, key, inst = self.evo_config()
-            msgs = evolution.find_messages(url, key, inst, digits, limit=80) if (url and key and inst) else []
+            db_msgs = self.server.store.list_whatsapp_messages(owner, variants)
+            evo_msgs = []
+            if url and key and inst:
+                for v in variants:
+                    evo_msgs.extend(evolution.find_messages(url, key, inst, v, limit=80))
+            by_id = {}
+            for m in db_msgs + evo_msgs:
+                mid = str(m.get("id") or "")
+                if not mid:
+                    continue
+                by_id[mid] = m
+            msgs = sorted(by_id.values(), key=lambda m: int(m.get("timestamp") or 0))
             if not msgs:
-                sent_rec = self.server.store.list_whatsapp_sent(owner).get(digits)
+                sent_map = self.server.store.list_whatsapp_sent(owner)
+                sent_rec = next((sent_map[v] for v in variants if v in sent_map), None)
                 if sent_rec and sent_rec.get("message"):
                     ts = 0
                     try:
@@ -1604,12 +1653,45 @@ class Handler(BaseHTTPRequestHandler):
                 return self.fail(404, "Usuário não encontrado.")
             log(f"usuário {updated['username']} -> {'ativo' if updated['active'] else 'inativo'}")
             return self.reply(200, updated)
+        if path == "/api/v1/whatsapp/webhook":
+            body = self.body()
+            if body is _REPLIED:
+                return
+            if not isinstance(body, dict):
+                return self.reply(200, {"ok": True})
+            event = str(body.get("event") or "").strip().lower()
+            inst = str(body.get("instance") or "").strip()
+            owner = self.server.store.find_owner_by_instance(inst) or getattr(self.server, "admin_user", "") or "local"
+            if event in ("messages.upsert", "messages_upsert", "send.message", "send_message"):
+                raw_data = body.get("data")
+                items = raw_data if isinstance(raw_data, list) else ([raw_data] if isinstance(raw_data, dict) else [])
+                saved = 0
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    k = item.get("key") if isinstance(item.get("key"), dict) else {}
+                    jid = str(k.get("remoteJid") or "")
+                    digits = evolution._jid_to_digits(jid)
+                    if not digits or len(digits) < 10:
+                        continue
+                    text = evolution._extract_message_text(item.get("message"))
+                    if not text:
+                        continue
+                    msg_id = str(k.get("id") or f"wh-{digits}-{int(time.time() * 1000)}")
+                    from_me = bool(k.get("fromMe"))
+                    push_name = str(item.get("pushName") or "").strip()
+                    ts = int(item.get("messageTimestamp") or time.time())
+                    self.server.store.save_whatsapp_message(owner, inst, digits, msg_id, from_me, push_name, text, ts)
+                    saved += 1
+                if saved:
+                    log(f"Webhook WhatsApp ({inst}): {saved} mensagem(ns) sincronizada(s)")
+            return self.reply(200, {"ok": True})
         if path == "/api/v1/whatsapp/connect":
             body = self.body()
             if body is _REPLIED:
                 return
             url, key, inst = self.evo_config(body, create_if_missing=True)
-            return self.reply(200, evolution.connect_qrcode(url, key, inst))
+            return self.reply(200, evolution.connect_qrcode(url, key, inst, webhook_url=self.evo_webhook_url()))
         if path == "/api/v1/whatsapp/disconnect":
             body = self.body()
             if body is _REPLIED:
@@ -1651,6 +1733,11 @@ class Handler(BaseHTTPRequestHandler):
                     lead_title=str(body.get("lead_title") or ""),
                     message=text,
                 )
+                self.server.store.save_whatsapp_message(
+                    owner, inst, phone_digits,
+                    str(res.get("msg_id") or f"sent-{phone_digits}-{int(time.time() * 1000)}"),
+                    True, "", text, int(time.time()),
+                )
                 res["dispatch"] = rec
             return self.reply(200 if res.get("ok") else 400, res)
         if path == "/api/v1/whatsapp/reply":
@@ -1659,10 +1746,19 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if not isinstance(body, dict):
                 return self.fail(400, "Corpo JSON inválido.")
+            sess = self.current_session()
+            owner = sess["username"] if sess else "local"
             url, key, inst = self.evo_config(body)
             raw_phone = str(body.get("phone") or "")
+            phone_digits = evolution.normalize_whatsapp_number(raw_phone)
             text = str(body.get("text") or "").strip()
             res = evolution.send_text(url, key, inst, raw_phone, text)
+            if res.get("ok") and phone_digits:
+                self.server.store.save_whatsapp_message(
+                    owner, inst, phone_digits,
+                    str(res.get("msg_id") or f"reply-{phone_digits}-{int(time.time() * 1000)}"),
+                    True, "", text, int(time.time()),
+                )
             return self.reply(200 if res.get("ok") else 400, res)
         if path == "/api/v1/ai/analyze-lead":
             body = self.body()

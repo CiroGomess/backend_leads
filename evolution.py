@@ -75,6 +75,28 @@ def normalize_whatsapp_number(phone: str) -> str:
     return digits
 
 
+def phone_variants_br(phone: str) -> list[str]:
+    """Retorna variantes com e sem o 9º dígito brasileiro para casar JIDs do WhatsApp com leads."""
+    d = normalize_whatsapp_number(phone)
+    if not d:
+        return []
+    out = [d]
+    if d.startswith("55"):
+        if len(d) == 13 and d[4] == "9":
+            out.append(d[:4] + d[5:])
+        elif len(d) == 12:
+            out.append(d[:4] + "9" + d[4:])
+    return out
+
+
+def canonical_phone_key(phone: str) -> str:
+    """Chave estável de comparação: no Brasil ignora diferença de 9º dígito (55 + DDD + 8 últimos)."""
+    d = normalize_whatsapp_number(phone)
+    if d.startswith("55") and len(d) == 13 and d[4] == "9":
+        return d[:4] + d[5:]
+    return d
+
+
 def normalize_qr_base64(raw: str | None) -> str | None:
     if not raw or not isinstance(raw, str):
         return None
@@ -200,7 +222,44 @@ def get_status(base_url: str, apikey: str, instance: str) -> dict[str, Any]:
         }
 
 
-def connect_qrcode(base_url: str, apikey: str, instance: str) -> dict[str, Any]:
+def set_webhook(base_url: str, apikey: str, instance: str, webhook_url: str) -> bool:
+    """Registra automaticamente o webhook da instância na Evolution API para receber mensagens em tempo real."""
+    url = clean_url(base_url)
+    key = (apikey or "").strip()
+    inst = (instance or "").strip()
+    wh = (webhook_url or "").strip()
+    if not (url and key and inst and wh.startswith(("http://", "https://"))):
+        return False
+    events = ["MESSAGES_UPSERT", "CONNECTION_UPDATE"]
+    payloads = [
+        {
+            "webhook": {
+                "enabled": True,
+                "url": wh,
+                "webhookByEvents": False,
+                "webhookBase64": False,
+                "events": events,
+            }
+        },
+        {
+            "enabled": True,
+            "url": wh,
+            "webhook_by_events": False,
+            "webhook_base64": False,
+            "events": events,
+        },
+    ]
+    for payload in payloads:
+        try:
+            code, _ = _req("POST", f"{url}/webhook/set/{urllib.parse.quote(inst)}", key, payload)
+            if code in (200, 201):
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def connect_qrcode(base_url: str, apikey: str, instance: str, webhook_url: str = "") -> dict[str, Any]:
     url = clean_url(base_url)
     key = (apikey or "").strip()
     inst = (instance or "").strip()
@@ -220,12 +279,22 @@ def connect_qrcode(base_url: str, apikey: str, instance: str) -> dict[str, Any]:
                 pass
 
     try:
-        code, cdata = _req("POST", f"{url}/instance/create", key, {
+        create_payload: dict[str, Any] = {
             "instanceName": inst,
             "token": "",
             "qrcode": True,
             "integration": "WHATSAPP-BAILEYS",
-        })
+        }
+        if webhook_url and webhook_url.startswith(("http://", "https://")):
+            create_payload["webhook"] = {
+                "url": webhook_url,
+                "byEvents": False,
+                "base64": False,
+                "events": ["MESSAGES_UPSERT", "CONNECTION_UPDATE"],
+            }
+        code, cdata = _req("POST", f"{url}/instance/create", key, create_payload)
+        if webhook_url:
+            set_webhook(url, key, inst, webhook_url)
         if code in (200, 201) and isinstance(cdata, dict):
             qr = cdata.get("base64") or (cdata.get("qrcode") or {}).get("base64")
             if qr:
@@ -297,7 +366,12 @@ def send_text(base_url: str, apikey: str, instance: str, phone: str, text: str) 
             "text": text.strip(),
         })
         if code in (200, 201):
-            return {"ok": True, "phone": number, "message": "Enviada com sucesso."}
+            msg_id = ""
+            if isinstance(data, dict):
+                k = data.get("key")
+                if isinstance(k, dict) and k.get("id"):
+                    msg_id = str(k["id"])
+            return {"ok": True, "phone": number, "msg_id": msg_id, "message": "Enviada com sucesso."}
         detail = ""
         raw_str = ""
         if isinstance(data, dict):

@@ -186,6 +186,22 @@ PG_SCHEMA_STATEMENTS = [
         atualizado_em TIMESTAMPTZ NOT NULL DEFAULT NOW()
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS whatsapp_messages (
+        id BIGSERIAL PRIMARY KEY,
+        owner_user VARCHAR(60) NOT NULL DEFAULT '',
+        instance_name VARCHAR(64) NOT NULL DEFAULT '',
+        phone_digits VARCHAR(32) NOT NULL,
+        msg_id VARCHAR(140) NOT NULL,
+        from_me BOOLEAN NOT NULL DEFAULT FALSE,
+        push_name VARCHAR(160) NOT NULL DEFAULT '',
+        texto TEXT NOT NULL DEFAULT '',
+        msg_timestamp BIGINT NOT NULL DEFAULT 0,
+        criado_em TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        UNIQUE (owner_user, msg_id)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_wa_msg_owner_phone ON whatsapp_messages (owner_user, phone_digits, msg_timestamp)",
 ]
 
 
@@ -629,6 +645,62 @@ class PostgresSync:
                 conn.close()
         except Exception as e:
             self.log(f"aviso fetch_whatsapp_instances PostgreSQL: {type(e).__name__}: {e}")
+            return []
+
+    def sync_whatsapp_message(self, owner_user: str, instance_name: str, phone_digits: str,
+                              msg_id: str, from_me: bool, push_name: str, text: str, timestamp: int):
+        if not self.connected or not phone_digits or not msg_id or not text:
+            return
+        try:
+            conn = self._connect()
+            try:
+                with conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            """
+                            INSERT INTO whatsapp_messages
+                                (owner_user, instance_name, phone_digits, msg_id, from_me, push_name, texto, msg_timestamp)
+                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                            ON CONFLICT (owner_user, msg_id) DO UPDATE SET
+                                texto = EXCLUDED.texto,
+                                msg_timestamp = GREATEST(whatsapp_messages.msg_timestamp, EXCLUDED.msg_timestamp)
+                            """,
+                            ((owner_user or "").lower(), (instance_name or "")[:64], phone_digits[:32],
+                             msg_id[:140], bool(from_me), (push_name or "")[:160], text[:4000], int(timestamp or 0)),
+                        )
+            finally:
+                conn.close()
+        except Exception:
+            pass
+
+    def fetch_whatsapp_messages(self) -> list[dict]:
+        if not self.connected:
+            return []
+        try:
+            conn = self._connect()
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT owner_user, instance_name, phone_digits, msg_id, from_me, push_name, texto, msg_timestamp "
+                        "FROM whatsapp_messages ORDER BY msg_timestamp ASC, id ASC"
+                    )
+                    return [
+                        {
+                            "owner_user": str(r[0] or ""),
+                            "instance_name": str(r[1] or ""),
+                            "phone_digits": str(r[2] or ""),
+                            "msg_id": str(r[3] or ""),
+                            "from_me": bool(r[4]),
+                            "push_name": str(r[5] or ""),
+                            "text": str(r[6] or ""),
+                            "timestamp": int(r[7] or 0),
+                        }
+                        for r in cur.fetchall()
+                    ]
+            finally:
+                conn.close()
+        except Exception as e:
+            self.log(f"aviso fetch_whatsapp_messages PostgreSQL: {type(e).__name__}: {e}")
             return []
 
 
