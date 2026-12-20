@@ -430,10 +430,30 @@ def _extract_message_text(msg_obj: Any) -> str:
 
 
 def _jid_to_digits(jid: str) -> str:
-    if not jid or "@g.us" in jid or "@broadcast" in jid or "status@" in jid:
+    if not jid or "@g.us" in jid or "@broadcast" in jid or "status@" in jid or "@lid" in jid:
         return ""
     raw = str(jid).split("@")[0].split(":")[0]
     return normalize_whatsapp_number(raw)
+
+
+def extract_phone_from_key(key_obj: Any, fallback_obj: Any = None) -> str:
+    """Extrai o telefone real mesmo quando o WhatsApp Business usa @lid (olhando remoteJidAlt / senderPn)."""
+    k = key_obj if isinstance(key_obj, dict) else {}
+    f = fallback_obj if isinstance(fallback_obj, dict) else {}
+    for candidate in (
+        k.get("remoteJid"),
+        k.get("remoteJidAlt"),
+        k.get("senderPn"),
+        k.get("participantAlt"),
+        k.get("participant"),
+        f.get("remoteJid"),
+        f.get("remoteJidAlt"),
+        f.get("sender"),
+    ):
+        d = _jid_to_digits(str(candidate or ""))
+        if d and len(d) >= 10:
+            return d
+    return ""
 
 
 def find_chats(base_url: str, apikey: str, instance: str) -> list[dict[str, Any]]:
@@ -509,8 +529,8 @@ def find_messages(base_url: str, apikey: str, instance: str, phone: str, limit: 
             if not isinstance(rec, dict):
                 continue
             k = rec.get("key") if isinstance(rec.get("key"), dict) else {}
-            r_jid = str(k.get("remoteJid") or "")
-            if r_jid and _jid_to_digits(r_jid) != digits:
+            rec_digits = extract_phone_from_key(k, rec)
+            if rec_digits and canonical_phone_key(rec_digits) != canonical_phone_key(digits):
                 continue
             text = _extract_message_text(rec.get("message"))
             if not text:

@@ -1670,8 +1670,7 @@ class Handler(BaseHTTPRequestHandler):
                     if not isinstance(item, dict):
                         continue
                     k = item.get("key") if isinstance(item.get("key"), dict) else {}
-                    jid = str(k.get("remoteJid") or "")
-                    digits = evolution._jid_to_digits(jid)
+                    digits = evolution.extract_phone_from_key(k, item)
                     if not digits or len(digits) < 10:
                         continue
                     text = evolution._extract_message_text(item.get("message"))
