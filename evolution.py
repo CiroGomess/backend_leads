@@ -322,3 +322,134 @@ def send_text(base_url: str, apikey: str, instance: str, phone: str, text: str) 
         return {"ok": False, "phone": number, "message": f"Falha no envio (HTTP {code}){': ' + detail if detail else ''}."}
     except Exception as e:
         return {"ok": False, "phone": number, "message": f"Erro de conexão: {_err_detail(e)}"}
+
+
+def _extract_message_text(msg_obj: Any) -> str:
+    """Extrai texto legível de um objeto message do Baileys / Evolution API v2."""
+    if not isinstance(msg_obj, dict):
+        return ""
+    if isinstance(msg_obj.get("conversation"), str) and msg_obj["conversation"].strip():
+        return msg_obj["conversation"].strip()
+    ext = msg_obj.get("extendedTextMessage")
+    if isinstance(ext, dict) and isinstance(ext.get("text"), str):
+        return ext["text"].strip()
+    for media_key, fallback_lbl in (
+        ("imageMessage", "[Imagem]"),
+        ("videoMessage", "[Vídeo]"),
+        ("documentMessage", "[Documento]"),
+        ("audioMessage", "[Áudio]"),
+        ("stickerMessage", "[Figurinha]"),
+        ("locationMessage", "[Localização]"),
+        ("contactMessage", "[Contato]"),
+    ):
+        part = msg_obj.get(media_key)
+        if isinstance(part, dict):
+            cap = str(part.get("caption") or "").strip()
+            return f"{fallback_lbl} {cap}".strip() if cap else fallback_lbl
+    eph = msg_obj.get("ephemeralMessage")
+    if isinstance(eph, dict) and isinstance(eph.get("message"), dict):
+        return _extract_message_text(eph["message"])
+    v_once = msg_obj.get("viewOnceMessage") or msg_obj.get("viewOnceMessageV2")
+    if isinstance(v_once, dict) and isinstance(v_once.get("message"), dict):
+        return _extract_message_text(v_once["message"])
+    return ""
+
+
+def _jid_to_digits(jid: str) -> str:
+    if not jid or "@g.us" in jid or "@broadcast" in jid or "status@" in jid:
+        return ""
+    raw = str(jid).split("@")[0].split(":")[0]
+    return normalize_whatsapp_number(raw)
+
+
+def find_chats(base_url: str, apikey: str, instance: str) -> list[dict[str, Any]]:
+    """Lista chats individuais recentes na Evolution API v2 (`POST /chat/findChats/{instance}`)."""
+    url = clean_url(base_url)
+    key = (apikey or "").strip()
+    inst = (instance or "").strip()
+    if not (url and key and inst):
+        return []
+    try:
+        code, data = _req("POST", f"{url}/chat/findChats/{urllib.parse.quote(inst)}", key, {})
+        if code not in (200, 201) or not isinstance(data, list):
+            return []
+        chats = []
+        for item in data:
+            if not isinstance(item, dict):
+                continue
+            jid = str(item.get("remoteJid") or item.get("id") or "")
+            digits = _jid_to_digits(jid)
+            if not digits or len(digits) < 10:
+                continue
+            last_msg_obj = item.get("lastMessage") if isinstance(item.get("lastMessage"), dict) else {}
+            last_key = last_msg_obj.get("key") if isinstance(last_msg_obj.get("key"), dict) else {}
+            last_text = _extract_message_text(last_msg_obj.get("message"))
+            ts = int(last_msg_obj.get("messageTimestamp") or item.get("updatedAtTimestamp") or 0)
+            updated_iso = str(item.get("updatedAt") or "")
+            chats.append({
+                "phone_digits": digits,
+                "remote_jid": jid if "@" in jid else f"{digits}@s.whatsapp.net",
+                "name": str(item.get("name") or item.get("pushName") or "").strip(),
+                "last_message": last_text,
+                "last_from_me": bool(last_key.get("fromMe")),
+                "timestamp": ts,
+                "updated_at": updated_iso,
+                "unread_count": int(item.get("unreadCount") or 0),
+            })
+        return chats
+    except Exception:
+        return []
+
+
+def find_messages(base_url: str, apikey: str, instance: str, phone: str, limit: int = 80) -> list[dict[str, Any]]:
+    """Busca o histórico de mensagens de um contato na Evolution API v2 (`POST /chat/findMessages/{instance}`)."""
+    url = clean_url(base_url)
+    key = (apikey or "").strip()
+    inst = (instance or "").strip()
+    digits = normalize_whatsapp_number(phone)
+    if not (url and key and inst and digits):
+        return []
+    jid = f"{digits}@s.whatsapp.net"
+    try:
+        code, data = _req(
+            "POST",
+            f"{url}/chat/findMessages/{urllib.parse.quote(inst)}",
+            key,
+            {"where": {"key": {"remoteJid": jid}}, "limit": limit},
+        )
+        if code not in (200, 201):
+            return []
+        records = []
+        if isinstance(data, list):
+            records = data
+        elif isinstance(data, dict):
+            msgs = data.get("messages")
+            if isinstance(msgs, dict) and isinstance(msgs.get("records"), list):
+                records = msgs["records"]
+            elif isinstance(msgs, list):
+                records = msgs
+            elif isinstance(data.get("records"), list):
+                records = data["records"]
+        out = []
+        for rec in records:
+            if not isinstance(rec, dict):
+                continue
+            k = rec.get("key") if isinstance(rec.get("key"), dict) else {}
+            r_jid = str(k.get("remoteJid") or "")
+            if r_jid and _jid_to_digits(r_jid) != digits:
+                continue
+            text = _extract_message_text(rec.get("message"))
+            if not text:
+                continue
+            ts = int(rec.get("messageTimestamp") or 0)
+            out.append({
+                "id": str(k.get("id") or rec.get("id") or f"{ts}-{len(out)}"),
+                "from_me": bool(k.get("fromMe")),
+                "text": text,
+                "timestamp": ts,
+                "push_name": str(rec.get("pushName") or "").strip(),
+            })
+        out.sort(key=lambda m: m["timestamp"])
+        return out
+    except Exception:
+        return []

@@ -782,12 +782,12 @@ class Store:
         owner = (owner_user or "").strip().lower()
         with self.lock:
             rows = self.db.execute(
-                "SELECT phone_digits, job_id, lead_title, sent_at FROM whatsapp_dispatches "
+                "SELECT phone_digits, job_id, lead_title, sent_at, message FROM whatsapp_dispatches "
                 "WHERE owner_user = ? COLLATE NOCASE ORDER BY id DESC",
                 (owner,),
             ).fetchall()
         return {
-            r[0]: {"phone_digits": r[0], "job_id": r[1], "lead_title": r[2], "sent_at": r[3]}
+            r[0]: {"phone_digits": r[0], "job_id": r[1], "lead_title": r[2], "sent_at": r[3], "message": r[4] or ""}
             for r in rows
         }
 
