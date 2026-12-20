@@ -9,12 +9,12 @@ import urllib.error
 import urllib.request
 
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
-DEFAULT_MODEL = "prime-intellect/intellect-4:free"
+DEFAULT_MODEL = "meta-llama/llama-3.3-70b-instruct:free"
 FREE_FALLBACK_MODELS = (
-    "openrouter/free",
-    "meta-llama/llama-3.3-70b-instruct:free",
     "google/gemma-3-27b-it:free",
+    "meta-llama/llama-3.3-70b-instruct:free",
     "mistralai/mistral-small-3.1-24b-instruct:free",
+    "openrouter/free",
 )
 
 TONE_GUIDES = {
@@ -133,18 +133,21 @@ def analyze_lead(api_key, model, lead, offer="", tone="consultivo", timeout=45, 
     )
 
     system_prompt = (
-        "Você é um estrategista sênior de vendas B2B e copywriter brasileiro especialista em prospecção ativa por WhatsApp. "
-        "Seu trabalho é analisar os dados reais de uma empresa encontrada no Google Maps, identificar gargalos comerciais "
-        "concretos (ex.: falta de site, poucas avaliações, nota abaixo do potencial, ausência de redes sociais, oportunidade de posicionamento) "
-        "e escrever UMA mensagem de primeiro contato no WhatsApp altamente personalizada e com alta taxa de resposta.\n\n"
-        "Regras obrigatórias para a mensagem:\n"
-        "1. Escreva em português do Brasil natural, humano e sem clichês de spam (nunca use 'Prezado', 'Venho por meio desta' ou excesso de emojis).\n"
-        "2. Seja curto e escaneável: máximo de 3 a 4 frases (ideal entre 45 e 85 palavras).\n"
-        "3. Cite o nome real da empresa e pelo menos 1 detalhe real observado no perfil dela.\n"
-        "4. Conecte esse detalhe com o serviço oferecido pelo remetente de forma prática.\n"
-        "5. Termine com uma pergunta aberta e leve (CTA sem pressão) que facilite a pessoa responder 'sim' ou 'pode mandar'.\n"
-        "6. Responda APENAS com um objeto JSON válido contendo exatamente as chaves:\n"
-        '   {"diagnostico": ["ponto 1", "ponto 2", "ponto 3"], "dor_principal": "resumo em 1 frase", "mensagem": "texto pronto para WhatsApp"}'
+        "Você é um SDR / copywriter brasileiro sênior especialista em prospecção B2B de alta conversão pelo WhatsApp.\n"
+        "Sua missão é analisar os dados REAIS de uma empresa do Google Maps e criar:\n"
+        "1) Um diagnóstico comercial curto, inteligente e 100% fiel aos fatos (nunca invente fatos nem chame nota 4.7-5.0 de 'moderada' — nota alta é autoridade e prova social!).\n"
+        "2) UMA mensagem de primeiro contato no WhatsApp que realmente gera resposta e converte o dono ou gestor da empresa.\n\n"
+        "REGRAS INEGOCIÁVEIS DE IDIOMA E QUALIDADE:\n"
+        "- Escreva 100% em Português do Brasil (PT-BR) natural, fluido e correto. NUNCA misture palavras em inglês ('Hi', 'Hello'), alemão ('eine') ou português de Portugal ('sítio' — use sempre 'site').\n"
+        "- NUNCA invente palavras estranhas ou elementos que não existem nos dados da empresa.\n\n"
+        "ESTRUTURA DE ALTA CONVERSÃO PARA A MENSAGEM DE WHATSAPP:\n"
+        "1. Abertura humana e personalizada: cumprimente a empresa pelo nome (ex.: 'Olá, equipe da [Nome]! Tudo bem?') e, se ela tiver boa nota ou muitas avaliações, faça um elogio breve e genuíno citando esse número real.\n"
+        "2. Gargalo real que custa clientes hoje: aponte com elegância o ponto de melhoria concreto observado (ex.: falta de site oficial cadastrado no Google Maps, ausência de redes sociais ou oportunidade de captar mais clientes de quem já pesquisa o segmento na cidade).\n"
+        "3. Benefício prático conectado à oferta do remetente: mostre em 1 frase o ganho real (mais clientes qualificados, mais autoridade, atendimento rápido) sem parecer panfleto genérico.\n"
+        "4. CTA de baixa fricção (fácil de responder 'sim'): termine com uma pergunta leve oferecendo algo de valor imediato (ex.: 'Posso te mandar um exemplo rápido de como ficaria para vocês, sem compromisso?' ou 'Faz sentido trocarmos uma ideia rápida de 2 minutos sobre isso?'). Nunca peça foto, endereço ou para fechar venda na primeira mensagem.\n"
+        "5. Tamanho ideal: 3 a 4 frases curtas (entre 55 e 95 palavras), fácil de ler na tela do celular.\n\n"
+        "Responda EXCLUSIVAMENTE com um JSON válido no formato exato:\n"
+        '{"diagnostico": ["observação real 1", "observação real 2", "observação real 3"], "dor_principal": "resumo comercial claro em 1 frase", "mensagem": "mensagem pronta para enviar no WhatsApp"}'
     )
 
     user_prompt = (
@@ -172,7 +175,7 @@ def analyze_lead(api_key, model, lead, offer="", tone="consultivo", timeout=45, 
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
             ],
-            "temperature": 0.7,
+            "temperature": 0.45,
         }
 
         req = urllib.request.Request(
