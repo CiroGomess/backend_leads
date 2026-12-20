@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import json
 import re
+import secrets
+import string
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -29,6 +31,13 @@ def clean_url(raw: str) -> str:
 def clean_instance_name(prefix: str, username: str) -> str:
     base = re.sub(r"[^a-zA-Z0-9_-]+", "_", f"{prefix}_{username}".strip("_")).lower()
     return base[:48] or "mapsleads"
+
+
+def generate_instance_name(prefix: str = "mapsleads") -> str:
+    """Gera nome único para a Evolution API: prefixo + 8 letras maiúsculas aleatórias (ex.: mapsleadsDFSHJWUK)."""
+    clean_prefix = re.sub(r"[^a-zA-Z0-9_-]+", "", (prefix or "mapsleads").strip()) or "mapsleads"
+    suffix = "".join(secrets.choice(string.ascii_uppercase) for _ in range(8))
+    return f"{clean_prefix[:36]}{suffix}"
 
 
 def format_phone_br(raw: str) -> str:

@@ -110,7 +110,7 @@ def _normalize_result(content, lead, model_used, usage=None):
     }
 
 
-def analyze_lead(api_key, model, lead, offer="", tone="consultivo", timeout=45):
+def analyze_lead(api_key, model, lead, offer="", tone="consultivo", timeout=45, referer="http://localhost:3000"):
     """Analisa os dados de uma empresa e gera diagnóstico + mensagem de WhatsApp focada em conversão."""
     key = (api_key or "").strip()
     if not key:
@@ -164,7 +164,7 @@ def analyze_lead(api_key, model, lead, offer="", tone="consultivo", timeout=45):
         headers={
             "Authorization": f"Bearer {key}",
             "Content-Type": "application/json",
-            "HTTP-Referer": "http://localhost:3000",
+            "HTTP-Referer": referer or "http://localhost:3000",
             "X-Title": "Maps Leads B2B",
         },
     )

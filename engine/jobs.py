@@ -362,6 +362,12 @@ class Store:
                 "UNIQUE(owner_user, phone_digits))"
             )
             self.db.execute("CREATE INDEX IF NOT EXISTS idx_wa_owner ON whatsapp_dispatches (owner_user)")
+            self.db.execute(
+                "CREATE TABLE IF NOT EXISTS whatsapp_instances ("
+                "owner_user TEXT PRIMARY KEY, "
+                "instance_name TEXT NOT NULL, "
+                "updated_at TEXT NOT NULL DEFAULT '')"
+            )
 
     def _ensure_columns(self, table, cols):
         existing = {c[1] for c in self.db.execute(f"PRAGMA table_info({table})")}
@@ -724,6 +730,38 @@ class Store:
         if self.pg:
             self.pg.delete_whatsapp_dispatch(owner, phone_digits)
         return cur.rowcount > 0
+
+    def get_whatsapp_instance(self, owner_user):
+        owner = (owner_user or "").strip().lower()
+        with self.lock:
+            r = self.db.execute(
+                "SELECT instance_name FROM whatsapp_instances WHERE owner_user = ? COLLATE NOCASE",
+                (owner,),
+            ).fetchone()
+        return r[0] if r else ""
+
+    def set_whatsapp_instance(self, owner_user, instance_name):
+        owner = (owner_user or "").strip().lower()
+        now = utc_now()
+        with self.lock, self.db:
+            self.db.execute(
+                "INSERT INTO whatsapp_instances (owner_user, instance_name, updated_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(owner_user) DO UPDATE SET instance_name=excluded.instance_name, updated_at=excluded.updated_at",
+                (owner, instance_name, now),
+            )
+        if self.pg:
+            self.pg.sync_whatsapp_instance(owner, instance_name)
+        return instance_name
+
+    def clear_whatsapp_instance(self, owner_user):
+        owner = (owner_user or "").strip().lower()
+        with self.lock, self.db:
+            self.db.execute(
+                "DELETE FROM whatsapp_instances WHERE owner_user = ? COLLATE NOCASE",
+                (owner,),
+            )
+        if self.pg:
+            self.pg.delete_whatsapp_instance(owner)
 
 
 def public(job):

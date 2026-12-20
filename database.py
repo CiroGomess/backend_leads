@@ -179,6 +179,13 @@ PG_SCHEMA_STATEMENTS = [
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_wa_dispatch_owner ON whatsapp_dispatches (owner_user)",
+    """
+    CREATE TABLE IF NOT EXISTS whatsapp_instances (
+        owner_user VARCHAR(60) PRIMARY KEY,
+        instance_name VARCHAR(64) NOT NULL,
+        atualizado_em TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+    """,
 ]
 
 
@@ -409,6 +416,46 @@ class PostgresSync:
                         cur.execute(
                             "DELETE FROM whatsapp_dispatches WHERE LOWER(owner_user) = LOWER(%s) AND phone_digits = %s",
                             (owner_user or "", phone_digits[:32]),
+                        )
+            finally:
+                conn.close()
+        except Exception:
+            pass
+
+    def sync_whatsapp_instance(self, owner_user: str, instance_name: str):
+        if not self.connected or not instance_name:
+            return
+        try:
+            conn = self._connect()
+            try:
+                with conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            """
+                            INSERT INTO whatsapp_instances (owner_user, instance_name, atualizado_em)
+                            VALUES (%s, %s, NOW())
+                            ON CONFLICT (owner_user) DO UPDATE SET
+                                instance_name = EXCLUDED.instance_name,
+                                atualizado_em = NOW()
+                            """,
+                            ((owner_user or "").lower(), instance_name[:64]),
+                        )
+            finally:
+                conn.close()
+        except Exception:
+            pass
+
+    def delete_whatsapp_instance(self, owner_user: str):
+        if not self.connected:
+            return
+        try:
+            conn = self._connect()
+            try:
+                with conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            "DELETE FROM whatsapp_instances WHERE LOWER(owner_user) = LOWER(%s)",
+                            (owner_user or "",),
                         )
             finally:
                 conn.close()

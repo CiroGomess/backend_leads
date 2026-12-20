@@ -16,6 +16,7 @@ RUN mkdir -p .engine/data && chown -R gmskit:gmskit /app
 USER gmskit
 ENV CHROME=/usr/bin/chromium \
     PYTHONUNBUFFERED=1 \
+    IS_PRODUCTION=true \
     SCRAPER_WEB_MODE=1 \
     SCRAPER_HOST=0.0.0.0 \
     PORT=8081

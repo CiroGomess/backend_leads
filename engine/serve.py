@@ -72,6 +72,7 @@ TYPES = load_types()
 TYPES_JS = json.dumps(TYPES).replace("</", "<\\/")  # the What list, inlined in the page script
 _cities, _cities_lock = None, threading.Lock()
 ENV_KEYS = (
+    "IS_PRODUCTION", "FRONTEND_URL_LOCAL", "FRONTEND_URL_PROD", "BACKEND_URL_LOCAL", "BACKEND_URL_PROD",
     "PORT", "SCRAPER_PORT", "SCRAPER_HOST", "SCRAPER_API_KEY", "SCRAPER_HEADLESS",
     "SCRAPER_WEB_MODE", "ALLOWED_HOSTS", "SCRAPER_DATA_DIR", "USER_ADMIN", "PASSWORD_ADMIN",
     "JWT_SECRET_KEY", "JWT_ALGORITHM", "JWT_EXPIRE_DAYS",
@@ -80,6 +81,13 @@ ENV_KEYS = (
     "EVOLUTION_API_URL", "EVOLUTION_API_KEY", "EVOLUTION_INSTANCE_PREFIX",
     "OPENROUTER_API_KEY", "OPENROUTER_MODEL",
 )
+
+
+def _as_bool(v, default=False):
+    s = str(v if v is not None else "").strip().lower()
+    if not s:
+        return default
+    return s in ("1", "true", "yes", "on", "sim")
 SESSION_COOKIE = "web_screpar_session"
 SESSION_TTL = 180 * 86400  # 6 meses (180 dias)
 _login_attempts, _login_lock = {}, threading.Lock()
@@ -1247,13 +1255,20 @@ class Handler(BaseHTTPRequestHandler):
             self.fail(400, "the body is not valid JSON")
             return _REPLIED
 
-    def evo_config(self, body=None):
+    def evo_config(self, body=None, create_if_missing=False):
         sess = self.current_session() or {"username": "local"}
+        owner = sess["username"]
         b = body if isinstance(body, dict) else {}
         url = str(b.get("api_url") or getattr(self.server, "evo_url", "") or "").strip()
         key = str(b.get("api_key") or getattr(self.server, "evo_key", "") or "").strip()
         prefix = getattr(self.server, "evo_prefix", "mapsleads") or "mapsleads"
-        inst = str(b.get("instance") or "").strip() or evolution.clean_instance_name(prefix, sess["username"])
+        manual = str(b.get("instance") or "").strip()
+        if manual:
+            inst = manual
+        else:
+            inst = self.server.store.get_whatsapp_instance(owner)
+            if not inst and create_if_missing:
+                inst = self.server.store.set_whatsapp_instance(owner, evolution.generate_instance_name(prefix))
         return url, key, inst
 
     def can_access_job(self, job):
@@ -1294,9 +1309,14 @@ class Handler(BaseHTTPRequestHandler):
             return
         path, _, query = self.path.partition("?")
         if path == "/healthz":
+            is_prod = bool(getattr(self.server, "is_production", False))
             return self.reply(200, {
                 "status": "ok",
                 "version": VERSION,
+                "is_production": is_prod,
+                "environment": "production" if is_prod else "local",
+                "frontend_url": getattr(self.server, "frontend_url", ""),
+                "backend_url": getattr(self.server, "backend_url", ""),
                 "web_mode": getattr(self.server, "web_mode", False),
                 "auth_enabled": bool(getattr(self.server, "admin_user", "") and getattr(self.server, "admin_pass", "")),
                 "database": getattr(self.server, "db_info", {"configured": False, "name": "web_screpar"}),
@@ -1505,14 +1525,18 @@ class Handler(BaseHTTPRequestHandler):
             body = self.body()
             if body is _REPLIED:
                 return
-            url, key, inst = self.evo_config(body)
+            url, key, inst = self.evo_config(body, create_if_missing=True)
             return self.reply(200, evolution.connect_qrcode(url, key, inst))
         if path == "/api/v1/whatsapp/disconnect":
             body = self.body()
             if body is _REPLIED:
                 return
+            sess = self.current_session() or {"username": "local"}
             url, key, inst = self.evo_config(body)
-            return self.reply(200, evolution.disconnect(url, key, inst))
+            res = evolution.disconnect(url, key, inst) if inst else {"sucesso": True, "conectado": False, "mensagem": "Desconectado."}
+            if not (isinstance(body, dict) and str(body.get("instance") or "").strip()):
+                self.server.store.clear_whatsapp_instance(sess["username"])
+            return self.reply(200, res)
         if path == "/api/v1/whatsapp/send":
             body = self.body()
             if body is _REPLIED:
@@ -1561,7 +1585,8 @@ class Handler(BaseHTTPRequestHandler):
             model = str(body.get("model") or default_model).strip()
             offer = str(body.get("offer") or "").strip()
             tone = str(body.get("tone") or "consultivo").strip()
-            res = ai_agent.analyze_lead(api_key, model, lead, offer=offer, tone=tone)
+            referer = getattr(self.server, "frontend_url", "") or "http://localhost:3000"
+            res = ai_agent.analyze_lead(api_key, model, lead, offer=offer, tone=tone, referer=referer)
             if not res.get("ok"):
                 err_txt = res.get("error") or "Falha ao analisar empresa com OpenRouter."
                 log(f"OpenRouter erro: {err_txt}")
@@ -1696,7 +1721,8 @@ def make_servers(port, store, worker, api_key="", host="127.0.0.1", web_mode=Fal
                  cookie_name=SESSION_COOKIE, cookie_secure=False, db_info=None, user_store=None,
                  jwt_secret="", jwt_expire_days=auth.DEFAULT_EXPIRE_DAYS,
                  evo_url="", evo_key="", evo_prefix="mapsleads",
-                 openrouter_key="", openrouter_model=ai_agent.DEFAULT_MODEL):
+                 openrouter_key="", openrouter_model=ai_agent.DEFAULT_MODEL,
+                 is_production=False, frontend_url="", backend_url=""):
     """The server on host:port. On 127.0.0.1 also one on [::1]:port when this machine has IPv6
     loopback (Windows tries ::1 first for "localhost" and waits ~2 s before falling back)."""
     if port and port_taken(port):
@@ -1727,13 +1753,27 @@ def make_servers(port, store, worker, api_key="", host="127.0.0.1", web_mode=Fal
         s.evo_prefix = evo_prefix or "mapsleads"
         s.openrouter_key = openrouter_key
         s.openrouter_model = openrouter_model or ai_agent.DEFAULT_MODEL
+        s.is_production = bool(is_production)
+        s.frontend_url = frontend_url
+        s.backend_url = backend_url
     return servers
 
 
 def main():
     env = read_env()
-    web_default = env["SCRAPER_WEB_MODE"].strip().lower() not in ("0", "false", "no", "off")
-    default_host = env["SCRAPER_HOST"].strip() or ("0.0.0.0" if (in_container() or env["PORT"]) else "127.0.0.1")
+    is_production = _as_bool(env.get("IS_PRODUCTION"), default=False)
+    frontend_url = (
+        (env.get("FRONTEND_URL_PROD") or "https://frontendleads-production.up.railway.app").strip().rstrip("/")
+        if is_production
+        else (env.get("FRONTEND_URL_LOCAL") or "http://localhost:3000").strip().rstrip("/")
+    )
+    backend_url = (
+        (env.get("BACKEND_URL_PROD") or "https://backendleads-production.up.railway.app").strip().rstrip("/")
+        if is_production
+        else (env.get("BACKEND_URL_LOCAL") or "http://localhost:8081").strip().rstrip("/")
+    )
+    web_default = True if is_production else (env["SCRAPER_WEB_MODE"].strip().lower() not in ("0", "false", "no", "off"))
+    default_host = "0.0.0.0" if (is_production or in_container()) else (env["SCRAPER_HOST"].strip() or "127.0.0.1")
     default_data = env["SCRAPER_DATA_DIR"].strip() or os.path.join(browser.HOME, "data")
     ap = argparse.ArgumentParser(description="Google Maps Scraper Web (HTTP API e interface web).")
     ap.add_argument("--port", type=int, help="porta HTTP (padrão: PORT ou SCRAPER_PORT, senão 8080)")
@@ -1763,9 +1803,13 @@ def main():
     admin_pass = env["PASSWORD_ADMIN"]
     raw_cors = env["CORS_ORIGINS"].strip()
     cors_origins = {o.strip().rstrip("/").lower() for o in raw_cors.split(",") if o.strip()} if raw_cors else set()
+    if frontend_url:
+        cors_origins.add(frontend_url.lower())
+    if not is_production:
+        cors_origins.update({"http://localhost:3000", "http://127.0.0.1:3000"})
     cors_credentials = env["CORS_ALLOW_CREDENTIALS"].strip().lower() not in ("0", "false", "no", "off")
     cookie_name = env["SESSION_COOKIE_NAME"].strip() or SESSION_COOKIE
-    cookie_secure = env["SESSION_COOKIE_SECURE"].strip().lower() in ("1", "true", "yes", "on")
+    cookie_secure = True if is_production else _as_bool(env["SESSION_COOKIE_SECURE"], default=False)
     db_info = pg_sync.info()
     jwt_secret = env["JWT_SECRET_KEY"].strip()
     try:
@@ -1783,7 +1827,8 @@ def main():
                                evo_url=env["EVOLUTION_API_URL"].strip(), evo_key=env["EVOLUTION_API_KEY"].strip(),
                                evo_prefix=env["EVOLUTION_INSTANCE_PREFIX"].strip() or "mapsleads",
                                openrouter_key=env["OPENROUTER_API_KEY"].strip(),
-                               openrouter_model=env["OPENROUTER_MODEL"].strip() or ai_agent.DEFAULT_MODEL)
+                               openrouter_model=env["OPENROUTER_MODEL"].strip() or ai_agent.DEFAULT_MODEL,
+                               is_production=is_production, frontend_url=frontend_url, backend_url=backend_url)
     except OSError as e:
         sys.exit(f"✗ Não foi possível escutar em {a.host}:{port}: {e}")
     # Only now: an engine that cannot bind (another one runs on this data) must not touch its jobs.
