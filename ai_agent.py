@@ -10,6 +10,12 @@ import urllib.request
 
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 DEFAULT_MODEL = "prime-intellect/intellect-4:free"
+FREE_FALLBACK_MODELS = (
+    "openrouter/free",
+    "meta-llama/llama-3.3-70b-instruct:free",
+    "google/gemma-3-27b-it:free",
+    "mistralai/mistral-small-3.1-24b-instruct:free",
+)
 
 TONE_GUIDES = {
     "consultivo": "Tom consultivo, profissional e respeitoso, como um especialista que olhou o perfil da empresa antes de chamar.",
@@ -148,52 +154,80 @@ def analyze_lead(api_key, model, lead, offer="", tone="consultivo", timeout=45, 
         "Analise essa empresa e retorne o JSON com diagnostico, dor_principal e mensagem pronta para conversão no WhatsApp."
     )
 
-    payload = {
-        "model": chosen_model,
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ],
-        "temperature": 0.7,
-    }
+    # Monta a fila de tentativas: primeiro o modelo pedido; se for :free e der 429/502/503/404,
+    # tenta automaticamente outros modelos gratuitos disponíveis na OpenRouter.
+    models_to_try = [chosen_model]
+    if chosen_model.endswith(":free") or chosen_model == "openrouter/free":
+        for fb in FREE_FALLBACK_MODELS:
+            if fb not in models_to_try:
+                models_to_try.append(fb)
 
-    req = urllib.request.Request(
-        OPENROUTER_URL,
-        data=json.dumps(payload).encode("utf-8"),
-        method="POST",
-        headers={
-            "Authorization": f"Bearer {key}",
-            "Content-Type": "application/json",
-            "HTTP-Referer": referer or "http://localhost:3000",
-            "X-Title": "Maps Leads B2B",
-        },
-    )
+    last_error = ""
+    last_code = 0
 
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8", "replace")
-            data = json.loads(raw)
-    except urllib.error.HTTPError as e:
-        err_body = ""
+    for current_model in models_to_try:
+        payload = {
+            "model": current_model,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            "temperature": 0.7,
+        }
+
+        req = urllib.request.Request(
+            OPENROUTER_URL,
+            data=json.dumps(payload).encode("utf-8"),
+            method="POST",
+            headers={
+                "Authorization": f"Bearer {key}",
+                "Content-Type": "application/json",
+                "HTTP-Referer": referer or "http://localhost:3000",
+                "X-Title": "Maps Leads B2B",
+            },
+        )
+
         try:
-            err_body = e.read().decode("utf-8", "replace")
-            err_json = json.loads(err_body)
-            msg = err_json.get("error", {}).get("message") or err_json.get("message") or err_body[:240]
-        except Exception:
-            msg = err_body[:240] or f"HTTP {e.code}"
-        return {"ok": False, "error": f"Erro OpenRouter (HTTP {e.code}): {msg}", "model": chosen_model}
-    except urllib.error.URLError as e:
-        return {"ok": False, "error": f"Não foi possível conectar à OpenRouter: {e.reason}", "model": chosen_model}
-    except Exception as e:
-        return {"ok": False, "error": f"Falha ao chamar OpenRouter: {type(e).__name__}: {e}", "model": chosen_model}
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read().decode("utf-8", "replace")
+                data = json.loads(raw)
+        except urllib.error.HTTPError as e:
+            last_code = e.code
+            err_body = ""
+            try:
+                err_body = e.read().decode("utf-8", "replace")
+                err_json = json.loads(err_body)
+                msg = err_json.get("error", {}).get("message") or err_json.get("message") or err_body[:240]
+            except Exception:
+                msg = err_body[:240] or f"HTTP {e.code}"
+            last_error = f"Erro OpenRouter (HTTP {e.code}): {msg}"
+            # 429 (limite/fila no provedor gratuito), 404 (modelo indisponível), 502/503 -> tenta próximo fallback
+            if e.code in (429, 404, 500, 502, 503, 504):
+                continue
+            return {"ok": False, "error": last_error, "model": current_model}
+        except urllib.error.URLError as e:
+            return {"ok": False, "error": f"Não foi possível conectar à OpenRouter: {e.reason}", "model": current_model}
+        except Exception as e:
+            return {"ok": False, "error": f"Falha ao chamar OpenRouter: {type(e).__name__}: {e}", "model": current_model}
 
-    choices = data.get("choices") or []
-    message_obj = (choices[0] or {}).get("message") if choices else {}
-    content = str((message_obj or {}).get("content") or "").strip()
-    if not content:
-        # Alguns modelos de raciocínio colocam conteúdo parcial em reasoning se content vier vazio
-        content = str((message_obj or {}).get("reasoning") or "").strip()
-    if not content:
-        return {"ok": False, "error": "O modelo da OpenRouter retornou uma resposta vazia.", "model": chosen_model}
+        choices = data.get("choices") or []
+        message_obj = (choices[0] or {}).get("message") if choices else {}
+        content = str((message_obj or {}).get("content") or "").strip()
+        if not content:
+            content = str((message_obj or {}).get("reasoning") or "").strip()
+        if not content:
+            last_error = "O modelo da OpenRouter retornou uma resposta vazia."
+            continue
 
-    return _normalize_result(content, lead, data.get("model") or chosen_model, usage=data.get("usage"))
+        return _normalize_result(content, lead, data.get("model") or current_model, usage=data.get("usage"))
+
+    if last_code == 429:
+        return {
+            "ok": False,
+            "error": (
+                "Os modelos gratuitos da OpenRouter estão temporariamente congestionados (HTTP 429). "
+                "Aguarde alguns segundos e tente novamente, ou configure um modelo pago de baixo custo em OPENROUTER_MODEL no .env (ex.: openai/gpt-4o-mini)."
+            ),
+            "model": chosen_model,
+        }
+    return {"ok": False, "error": last_error or "Não foi possível obter resposta da OpenRouter.", "model": chosen_model}
