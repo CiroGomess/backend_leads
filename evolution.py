@@ -22,10 +22,21 @@ TIMEOUT = 15
 
 
 def clean_url(raw: str) -> str:
-    u = (raw or "").strip().rstrip("/")
+    u = (raw or "").strip().strip('"').strip("'").rstrip("/")
+    if not u:
+        return ""
+    if not u.startswith(("http://", "https://")):
+        scheme = "http://" if u.startswith(("localhost", "127.0.0.1")) else "https://"
+        u = scheme + u
     if u.endswith("/manager"):
         u = u[:-8].rstrip("/")
     return u
+
+
+def _err_detail(e: Exception) -> str:
+    if isinstance(e, urllib.error.URLError):
+        return f"URLError ({e.reason})"
+    return f"{type(e).__name__}: {e}"
 
 
 def clean_instance_name(prefix: str, username: str) -> str:
@@ -74,7 +85,11 @@ def normalize_qr_base64(raw: str | None) -> str | None:
 
 
 def _req(method: str, url: str, apikey: str, payload: dict | None = None) -> tuple[int, Any]:
-    headers = {"apikey": apikey}
+    headers = {
+        "apikey": apikey,
+        "Accept": "application/json",
+        "User-Agent": "MapsLeadsB2B/2.5",
+    }
     data = None
     if payload is not None:
         headers["Content-Type"] = "application/json"
@@ -107,7 +122,17 @@ def get_status(base_url: str, apikey: str, instance: str) -> dict[str, Any]:
             "instancia": inst,
             "numero": "",
             "perfil": "",
-            "mensagem": "Configure EVOLUTION_API_URL e EVOLUTION_API_KEY no backend/.env (ou informe abaixo).",
+            "mensagem": "Configure EVOLUTION_API_URL e EVOLUTION_API_KEY nas variáveis de ambiente do backend.",
+        }
+    if not inst:
+        return {
+            "configurado": True,
+            "conectado": False,
+            "estado": "nao_criada",
+            "instancia": "",
+            "numero": "",
+            "perfil": "",
+            "mensagem": "Pronto para conectar. Clique em Conectar WhatsApp para gerar o QR Code.",
         }
     try:
         code, data = _req("GET", f"{url}/instance/connectionState/{urllib.parse.quote(inst)}", key)
@@ -171,7 +196,7 @@ def get_status(base_url: str, apikey: str, instance: str) -> dict[str, Any]:
             "instancia": inst,
             "numero": "",
             "perfil": "",
-            "mensagem": f"Não foi possível conectar à Evolution API: {type(e).__name__}",
+            "mensagem": f"Não foi possível conectar à Evolution API ({url}): {_err_detail(e)}",
         }
 
 
@@ -228,7 +253,7 @@ def connect_qrcode(base_url: str, apikey: str, instance: str) -> dict[str, Any]:
                 "mensagem": f"Evolution API não retornou QR Code (HTTP {code2})."}
     except Exception as e:
         return {"sucesso": False, "conectado": False, "estado": "erro", "instancia": inst,
-                "mensagem": f"Erro de comunicação com a Evolution API: {type(e).__name__}"}
+                "mensagem": f"Erro de comunicação com a Evolution API ({url}): {_err_detail(e)}"}
 
 
 def disconnect(base_url: str, apikey: str, instance: str) -> dict[str, Any]:
@@ -252,7 +277,7 @@ def disconnect(base_url: str, apikey: str, instance: str) -> dict[str, Any]:
             "mensagem": "WhatsApp desconectado com sucesso." if ok else f"Erro ao desconectar (HTTP {code}).",
         }
     except Exception as e:
-        return {"sucesso": False, "mensagem": f"Erro ao desconectar: {type(e).__name__}"}
+        return {"sucesso": False, "mensagem": f"Erro ao desconectar: {_err_detail(e)}"}
 
 
 def send_text(base_url: str, apikey: str, instance: str, phone: str, text: str) -> dict[str, Any]:
@@ -278,4 +303,4 @@ def send_text(base_url: str, apikey: str, instance: str, phone: str, text: str) 
             detail = str(data.get("message") or data.get("error") or data.get("raw") or "")[:140]
         return {"ok": False, "phone": number, "message": f"Falha no envio (HTTP {code}){': ' + detail if detail else ''}."}
     except Exception as e:
-        return {"ok": False, "phone": number, "message": f"Erro de conexão: {type(e).__name__}"}
+        return {"ok": False, "phone": number, "message": f"Erro de conexão: {_err_detail(e)}"}
