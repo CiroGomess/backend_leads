@@ -462,6 +462,175 @@ class PostgresSync:
         except Exception:
             pass
 
+    # ── Leitura direta do PostgreSQL (fonte de verdade em produção/Railway) ──
+    def fetch_jobs(self) -> list[dict]:
+        if not self.connected:
+            return []
+        try:
+            conn = self._connect()
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT id, owner_user, nome, status, parametros_json, progresso_json, erro, criado_em "
+                        "FROM jobs ORDER BY criado_em ASC"
+                    )
+                    out = []
+                    for r in cur.fetchall():
+                        data_obj = r[4] if isinstance(r[4], dict) else json.loads(r[4] or "{}")
+                        prog_obj = r[5] if isinstance(r[5], dict) else json.loads(r[5] or "{}")
+                        dt = r[7].isoformat(timespec="seconds") if hasattr(r[7], "isoformat") else str(r[7] or "")
+                        out.append({
+                            "id": str(r[0]),
+                            "owner_user": str(r[1] or ""),
+                            "name": str(r[2] or ""),
+                            "status": str(r[3] or "ok"),
+                            "data": data_obj,
+                            "progress": prog_obj,
+                            "error": str(r[6] or ""),
+                            "date": dt,
+                        })
+                    return out
+            finally:
+                conn.close()
+        except Exception as e:
+            self.log(f"aviso fetch_jobs PostgreSQL: {type(e).__name__}: {e}")
+            return []
+
+    def fetch_leads(self, job_id: str | None = None) -> list[dict]:
+        if not self.connected:
+            return []
+        try:
+            conn = self._connect()
+            try:
+                with conn.cursor() as cur:
+                    base_sql = (
+                        "SELECT job_id, owner_user, place_key, place_id, titulo, categoria, telefone, "
+                        "emails, website, endereco, nota, total_avaliacoes, instagram, facebook, linkedin, "
+                        "tiktok, youtube, x_twitter, dados_brutos, coletado_em FROM leads "
+                    )
+                    if job_id:
+                        cur.execute(base_sql + "WHERE job_id = %s ORDER BY id ASC", (job_id,))
+                    else:
+                        cur.execute(base_sql + "ORDER BY id ASC")
+                    out = []
+                    for r in cur.fetchall():
+                        raw = r[18] if isinstance(r[18], dict) else (json.loads(r[18]) if r[18] else {})
+                        dt = r[19].isoformat(timespec="seconds") if hasattr(r[19], "isoformat") else str(r[19] or "")
+                        out.append({
+                            "job_id": str(r[0]),
+                            "owner_user": str(r[1] or ""),
+                            "place_key": str(r[2] or ""),
+                            "place_id": str(r[3] or ""),
+                            "title": str(r[4] or ""),
+                            "category": str(r[5] or ""),
+                            "phone": str(r[6] or ""),
+                            "emails": str(r[7] or ""),
+                            "website": str(r[8] or ""),
+                            "address": str(r[9] or ""),
+                            "review_rating": str(r[10] or ""),
+                            "review_count": str(r[11] or ""),
+                            "instagram": str(r[12] or ""),
+                            "facebook": str(r[13] or ""),
+                            "linkedin": str(r[14] or ""),
+                            "tiktok": str(r[15] or ""),
+                            "youtube": str(r[16] or ""),
+                            "x": str(r[17] or ""),
+                            "raw": raw if isinstance(raw, dict) else {},
+                            "collected_at": dt,
+                        })
+                    return out
+            finally:
+                conn.close()
+        except Exception as e:
+            self.log(f"aviso fetch_leads PostgreSQL: {type(e).__name__}: {e}")
+            return []
+
+    def fetch_users(self) -> list[dict]:
+        if not self.connected:
+            return []
+        try:
+            conn = self._connect()
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT id, username, nome, email, senha_hash, role, plano, ativo, criado_em, ultimo_acesso "
+                        "FROM clientes ORDER BY criado_em ASC"
+                    )
+                    out = []
+                    for r in cur.fetchall():
+                        c_dt = r[8].isoformat(timespec="seconds") if hasattr(r[8], "isoformat") else str(r[8] or "")
+                        l_dt = r[9].isoformat(timespec="seconds") if hasattr(r[9], "isoformat") else str(r[9] or "")
+                        out.append({
+                            "id": str(r[0]),
+                            "username": str(r[1] or ""),
+                            "name": str(r[2] or ""),
+                            "email": str(r[3] or ""),
+                            "password_hash": str(r[4] or ""),
+                            "role": str(r[5] or "cliente"),
+                            "plan": str(r[6] or "Starter"),
+                            "active": bool(r[7]),
+                            "created_at": c_dt,
+                            "last_login": l_dt,
+                        })
+                    return out
+            finally:
+                conn.close()
+        except Exception as e:
+            self.log(f"aviso fetch_users PostgreSQL: {type(e).__name__}: {e}")
+            return []
+
+    def fetch_whatsapp_dispatches(self) -> list[dict]:
+        if not self.connected:
+            return []
+        try:
+            conn = self._connect()
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT owner_user, phone_digits, job_id, lead_title, mensagem, enviado_em "
+                        "FROM whatsapp_dispatches ORDER BY id ASC"
+                    )
+                    out = []
+                    for r in cur.fetchall():
+                        dt = r[5].isoformat(timespec="seconds") if hasattr(r[5], "isoformat") else str(r[5] or "")
+                        out.append({
+                            "owner_user": str(r[0] or ""),
+                            "phone_digits": str(r[1] or ""),
+                            "job_id": str(r[2] or ""),
+                            "lead_title": str(r[3] or ""),
+                            "message": str(r[4] or ""),
+                            "sent_at": dt,
+                        })
+                    return out
+            finally:
+                conn.close()
+        except Exception as e:
+            self.log(f"aviso fetch_whatsapp_dispatches PostgreSQL: {type(e).__name__}: {e}")
+            return []
+
+    def fetch_whatsapp_instances(self) -> list[dict]:
+        if not self.connected:
+            return []
+        try:
+            conn = self._connect()
+            try:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT owner_user, instance_name, atualizado_em FROM whatsapp_instances")
+                    out = []
+                    for r in cur.fetchall():
+                        dt = r[2].isoformat(timespec="seconds") if hasattr(r[2], "isoformat") else str(r[2] or "")
+                        out.append({
+                            "owner_user": str(r[0] or ""),
+                            "instance_name": str(r[1] or ""),
+                            "updated_at": dt,
+                        })
+                    return out
+            finally:
+                conn.close()
+        except Exception as e:
+            self.log(f"aviso fetch_whatsapp_instances PostgreSQL: {type(e).__name__}: {e}")
+            return []
+
 
 def database_info(env: dict[str, str] | None = None) -> dict[str, str | bool]:
     url = build_database_url(env)

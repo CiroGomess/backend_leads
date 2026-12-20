@@ -368,6 +368,101 @@ class Store:
                 "instance_name TEXT NOT NULL, "
                 "updated_at TEXT NOT NULL DEFAULT '')"
             )
+        if self.pg and getattr(self.pg, "connected", False):
+            self.hydrate_from_postgres()
+
+    def _row_from_pg_lead(self, l):
+        raw = l.get("raw") if isinstance(l.get("raw"), dict) else {}
+        row = dict(raw)
+        for k in ("place_id", "title", "category", "phone", "emails", "website", "address",
+                  "review_rating", "review_count", "instagram", "facebook", "linkedin", "tiktok", "youtube", "x"):
+            if not row.get(k) and l.get(k):
+                row[k] = l[k]
+        return row
+
+    def _rebuild_csv_from_leads(self, jid, job_data, pg_leads):
+        if not pg_leads:
+            return None
+        rows = [self._row_from_pg_lead(l) for l in pg_leads]
+        cols = fields(job_data if isinstance(job_data, dict) else {})
+        for extra_c in SOCIALS:
+            if any(r.get(extra_c) for r in rows) and extra_c not in cols:
+                cols.append(extra_c)
+        data = to_csv(rows, cols)
+        try:
+            tmp = self.csv_path(jid) + ".tmp"
+            with open(tmp, "wb") as f:
+                f.write(data)
+            os.replace(tmp, self.csv_path(jid))
+        except OSError:
+            pass
+        return data
+
+    def hydrate_from_postgres(self):
+        """Restaura jobs, leads (e CSVs), envios de WhatsApp e instâncias direto do PostgreSQL.
+        Essencial em containers efêmeros (Railway/Docker) para nunca perder dados após redeploy."""
+        if not (self.pg and getattr(self.pg, "connected", False)):
+            return
+        pg_jobs = self.pg.fetch_jobs()
+        pg_leads = self.pg.fetch_leads()
+        pg_dispatches = self.pg.fetch_whatsapp_dispatches()
+        pg_instances = self.pg.fetch_whatsapp_instances()
+
+        leads_by_job = {}
+        for l in pg_leads:
+            leads_by_job.setdefault(l["job_id"], []).append(l)
+
+        with self.lock, self.db:
+            for j in pg_jobs:
+                prog = dict(j.get("progress") or {})
+                j_leads = leads_by_job.get(j["id"], [])
+                if j_leads and not prog.get("places"):
+                    prog["places"] = len(j_leads)
+                self.db.execute(
+                    "INSERT INTO jobs (id, name, date, status, data, error, progress, owner_user) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+                    "ON CONFLICT(id) DO UPDATE SET "
+                    "name=excluded.name, status=excluded.status, data=excluded.data, "
+                    "error=excluded.error, progress=excluded.progress, owner_user=excluded.owner_user",
+                    (j["id"], j["name"], j["date"] or utc_now(), j["status"],
+                     json.dumps(j.get("data") or {}), j.get("error") or "",
+                     json.dumps(prog), j.get("owner_user") or ""),
+                )
+            for l in pg_leads:
+                self.db.execute(
+                    "INSERT OR IGNORE INTO leads ("
+                    "job_id, owner_user, place_key, place_id, title, category, phone, emails, website, "
+                    "address, review_rating, review_count, instagram, facebook, linkedin, tiktok, youtube, x, "
+                    "raw_json, collected_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (l["job_id"], l["owner_user"], l["place_key"], l["place_id"], l["title"], l["category"],
+                     l["phone"], l["emails"], l["website"], l["address"], l["review_rating"], l["review_count"],
+                     l["instagram"], l["facebook"], l["linkedin"], l["tiktok"], l["youtube"], l["x"],
+                     json.dumps(l.get("raw") or {}, ensure_ascii=False), l["collected_at"] or utc_now()),
+                )
+            for d in pg_dispatches:
+                self.db.execute(
+                    "INSERT INTO whatsapp_dispatches (owner_user, phone_digits, job_id, lead_title, message, sent_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?) "
+                    "ON CONFLICT(owner_user, phone_digits) DO UPDATE SET "
+                    "job_id=excluded.job_id, lead_title=excluded.lead_title, message=excluded.message, sent_at=excluded.sent_at",
+                    (d["owner_user"], d["phone_digits"], d["job_id"], d["lead_title"], d["message"], d["sent_at"] or utc_now()),
+                )
+            for inst in pg_instances:
+                self.db.execute(
+                    "INSERT INTO whatsapp_instances (owner_user, instance_name, updated_at) VALUES (?, ?, ?) "
+                    "ON CONFLICT(owner_user) DO UPDATE SET instance_name=excluded.instance_name, updated_at=excluded.updated_at",
+                    (inst["owner_user"], inst["instance_name"], inst["updated_at"] or utc_now()),
+                )
+            for j in pg_jobs:
+                j_leads = leads_by_job.get(j["id"], [])
+                if j_leads and not os.path.exists(self.csv_path(j["id"])):
+                    self._rebuild_csv_from_leads(j["id"], j.get("data") or {}, j_leads)
+
+        if hasattr(self.pg, "log"):
+            self.pg.log(
+                f"PostgreSQL carregado: {len(pg_jobs)} busca(s), {len(pg_leads)} empresa(s), "
+                f"{len(pg_dispatches)} envio(s) WhatsApp, {len(pg_instances)} instância(s)"
+            )
 
     def _ensure_columns(self, table, cols):
         existing = {c[1] for c in self.db.execute(f"PRAGMA table_info({table})")}
@@ -669,7 +764,14 @@ class Store:
                 with open(self.csv_path(jid), "rb") as f:
                     return f.read()
             except OSError:
-                return None
+                pass
+            # Fallback resiliente: reconstrói o CSV direto do PostgreSQL se o disco local estiver limpo
+            if self.pg and getattr(self.pg, "connected", False):
+                pg_leads = self.pg.fetch_leads(jid)
+                if pg_leads:
+                    job = self.get(jid)
+                    return self._rebuild_csv_from_leads(jid, (job or {}).get("Data") or {}, pg_leads)
+            return None
 
     def read_rows(self, jid):
         """The job's rows as dicts ([] before its first row)."""

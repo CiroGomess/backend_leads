@@ -74,6 +74,29 @@ class UserStore:
             ):
                 if col not in existing:
                     c.execute(f"ALTER TABLE users ADD COLUMN {col} {ddl}")
+        if self.pg and getattr(self.pg, "connected", False):
+            self.hydrate_from_postgres()
+
+    def hydrate_from_postgres(self) -> None:
+        if not (self.pg and getattr(self.pg, "connected", False)):
+            return
+        pg_users = self.pg.fetch_users()
+        if not pg_users:
+            return
+        with self._lock, self._conn() as c:
+            for u in pg_users:
+                if not u.get("username"):
+                    continue
+                c.execute(
+                    "INSERT INTO users (id, username, name, email, password_hash, role, plan, active, created_at, last_login) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                    "ON CONFLICT(id) DO UPDATE SET "
+                    "username=excluded.username, name=excluded.name, email=excluded.email, "
+                    "password_hash=CASE WHEN excluded.password_hash <> '' THEN excluded.password_hash ELSE users.password_hash END, "
+                    "role=excluded.role, plan=excluded.plan, active=excluded.active, last_login=excluded.last_login",
+                    (u["id"], u["username"], u["name"], u["email"], u["password_hash"], u["role"],
+                     u["plan"], 1 if u["active"] else 0, u["created_at"] or utc_now(), u["last_login"] or ""),
+                )
 
     def _conn(self) -> sqlite3.Connection:
         c = sqlite3.connect(self.path, timeout=15)
