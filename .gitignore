@@ -1,0 +1,36 @@
+# =============================================================================
+#  BACKEND LEADS (Python API + Engine) — .gitignore
+# =============================================================================
+
+# Variáveis de ambiente e chaves (ignora todos, inclusive .env.example)
+.env
+.env.*
+*.env
+
+# Dados locais do motor de mineração, perfis Chrome e bancos SQLite
+.engine/
+data/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.lock
+results-*.csv
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Logs e sistema
+*.log
+.DS_Store
+Thumbs.db

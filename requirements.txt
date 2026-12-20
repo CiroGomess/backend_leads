@@ -1,0 +1,2 @@
+# Driver PostgreSQL para conectar ao banco web_screpar (opcional no teste local com SQLite)
+psycopg2-binary>=2.9.9
