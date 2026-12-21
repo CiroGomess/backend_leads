@@ -267,6 +267,27 @@ PG_SCHEMA_STATEMENTS = [
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_wa_blacklist_owner ON whatsapp_blacklist (owner_user)",
+    """
+    CREATE TABLE IF NOT EXISTS app_settings (
+        setting_key VARCHAR(80) PRIMARY KEY,
+        setting_value TEXT NOT NULL DEFAULT '',
+        atualizado_em TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS ai_usage_logs (
+        id TEXT PRIMARY KEY,
+        owner_user VARCHAR(60) NOT NULL DEFAULT '',
+        action VARCHAR(40) NOT NULL DEFAULT '',
+        model VARCHAR(160) NOT NULL DEFAULT '',
+        prompt_tokens INTEGER NOT NULL DEFAULT 0,
+        completion_tokens INTEGER NOT NULL DEFAULT 0,
+        total_tokens INTEGER NOT NULL DEFAULT 0,
+        cost_usd DOUBLE PRECISION NOT NULL DEFAULT 0,
+        criado_em TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_ai_usage_owner ON ai_usage_logs (owner_user, criado_em)",
 ]
 
 
@@ -1101,6 +1122,96 @@ class PostgresSync:
                 conn.close()
         except Exception as e:
             self.log(f"aviso fetch_blacklist PostgreSQL: {type(e).__name__}: {e}")
+            return []
+
+    # ── Configurações globais (ex.: modelo OpenRouter ativo) ──
+    def sync_setting(self, key: str, value: str):
+        if not self.connected or not key:
+            return
+        try:
+            conn = self._connect()
+            try:
+                with conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            """
+                            INSERT INTO app_settings (setting_key, setting_value, atualizado_em)
+                            VALUES (%s, %s, NOW())
+                            ON CONFLICT (setting_key) DO UPDATE SET
+                                setting_value = EXCLUDED.setting_value,
+                                atualizado_em = NOW()
+                            """,
+                            (key[:80], str(value or "")[:4000]),
+                        )
+            finally:
+                conn.close()
+        except Exception:
+            pass
+
+    def fetch_settings(self) -> dict[str, str]:
+        if not self.connected:
+            return {}
+        try:
+            conn = self._connect()
+            try:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT setting_key, setting_value FROM app_settings")
+                    return {str(r[0]): str(r[1] or "") for r in cur.fetchall()}
+            finally:
+                conn.close()
+        except Exception:
+            return {}
+
+    # ── Logs de consumo de IA (tokens e custo por usuário) ──
+    def sync_ai_usage(self, rec: dict):
+        if not self.connected or not rec.get("id"):
+            return
+        try:
+            conn = self._connect()
+            try:
+                with conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            """
+                            INSERT INTO ai_usage_logs (id, owner_user, action, model, prompt_tokens, completion_tokens, total_tokens, cost_usd)
+                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                            ON CONFLICT (id) DO NOTHING
+                            """,
+                            (rec["id"], (rec.get("owner_user") or "").lower(), (rec.get("action") or "")[:40],
+                             (rec.get("model") or "")[:160], int(rec.get("prompt_tokens") or 0),
+                             int(rec.get("completion_tokens") or 0), int(rec.get("total_tokens") or 0),
+                             float(rec.get("cost_usd") or 0.0)),
+                        )
+            finally:
+                conn.close()
+        except Exception:
+            pass
+
+    def fetch_ai_usage(self) -> list[dict]:
+        if not self.connected:
+            return []
+        try:
+            conn = self._connect()
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT id, owner_user, action, model, prompt_tokens, completion_tokens, total_tokens, cost_usd, criado_em "
+                        "FROM ai_usage_logs ORDER BY criado_em DESC LIMIT 5000"
+                    )
+                    out = []
+                    for r in cur.fetchall():
+                        dt = r[8].isoformat(timespec="seconds") if hasattr(r[8], "isoformat") else str(r[8] or "")
+                        out.append({
+                            "id": str(r[0]), "owner_user": str(r[1] or ""), "action": str(r[2] or ""),
+                            "model": str(r[3] or ""), "prompt_tokens": int(r[4] or 0),
+                            "completion_tokens": int(r[5] or 0), "total_tokens": int(r[6] or 0),
+                            "cost_usd": float(r[7] or 0.0), "created_at": dt,
+                        })
+                    return out
+            finally:
+                conn.close()
+        except Exception as e:
+            self.log(f"aviso fetch_ai_usage PostgreSQL: {type(e).__name__}: {e}")
             return []
 
 

@@ -343,6 +343,7 @@ def suggest_chat_reply(api_key, model, contact_name, messages, offer="", goal=""
 
         parsed = _extract_json_block(content)
         model_used = data.get("model") or current_model
+        usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
         if parsed and str(parsed.get("resposta") or parsed.get("mensagem") or "").strip():
             valid_stages = ("novo", "abordado", "respondeu", "reuniao", "proposta", "fechado", "perdido")
             raw_stage = str(parsed.get("etapa_sugerida") or "").strip().lower()
@@ -354,6 +355,7 @@ def suggest_chat_reply(api_key, model, contact_name, messages, offer="", goal=""
                 "etapa_sugerida": etapa,
                 "leitura": str(parsed.get("leitura") or "Análise concluída com base no histórico da conversa.").strip(),
                 "resposta": str(parsed.get("resposta") or parsed.get("mensagem") or "").strip(),
+                "usage": usage,
             }
         cleaned = re.sub(r"```[a-zA-Z]*|```", "", content).strip()
         return {
@@ -362,6 +364,7 @@ def suggest_chat_reply(api_key, model, contact_name, messages, offer="", goal=""
             "temperatura": "Morno",
             "leitura": "Sugestão gerada pela IA com base nas últimas mensagens.",
             "resposta": cleaned,
+            "usage": usage,
         }
 
     if last_code == 429:
@@ -371,3 +374,69 @@ def suggest_chat_reply(api_key, model, contact_name, messages, offer="", goal=""
             "model": chosen_model,
         }
     return {"ok": False, "error": last_error or "Não foi possível gerar sugestão.", "model": chosen_model}
+
+
+def get_account_credits(api_key, timeout=12):
+    """Consulta saldo/créditos e consumo da conta OpenRouter (`/api/v1/credits` + `/api/v1/key`)."""
+    key = (api_key or "").strip()
+    if not key:
+        return {"ok": False, "error": "OPENROUTER_API_KEY não configurada."}
+
+    headers = {
+        "Authorization": f"Bearer {key}",
+        "Accept": "application/json",
+        "User-Agent": "MapsLeadsB2B/2.5",
+    }
+
+    def _get(url):
+        req = urllib.request.Request(url, headers=headers, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8", "replace"))
+        except Exception:
+            return 0, {}
+
+    out = {
+        "ok": False,
+        "total_credits": None,
+        "total_usage": None,
+        "remaining_credits": None,
+        "key_label": "",
+        "key_usage": None,
+        "key_usage_daily": None,
+        "key_usage_monthly": None,
+        "key_limit": None,
+        "key_limit_remaining": None,
+        "is_free_tier": None,
+    }
+
+    c_code, c_data = _get("https://openrouter.ai/api/v1/credits")
+    if c_code == 200 and isinstance(c_data, dict):
+        d = c_data.get("data") if isinstance(c_data.get("data"), dict) else c_data
+        tc = d.get("total_credits")
+        tu = d.get("total_usage")
+        if tc is not None and tu is not None:
+            out["ok"] = True
+            out["total_credits"] = round(float(tc), 6)
+            out["total_usage"] = round(float(tu), 6)
+            out["remaining_credits"] = round(max(0.0, float(tc) - float(tu)), 6)
+
+    k_code, k_data = _get("https://openrouter.ai/api/v1/key")
+    if k_code == 200 and isinstance(k_data, dict):
+        d = k_data.get("data") if isinstance(k_data.get("data"), dict) else k_data
+        out["ok"] = True
+        out["key_label"] = str(d.get("label") or "").strip()
+        if d.get("usage") is not None:
+            out["key_usage"] = round(float(d["usage"]), 6)
+        if d.get("usage_daily") is not None:
+            out["key_usage_daily"] = round(float(d["usage_daily"]), 6)
+        if d.get("usage_monthly") is not None:
+            out["key_usage_monthly"] = round(float(d["usage_monthly"]), 6)
+        if d.get("limit") is not None:
+            out["key_limit"] = round(float(d["limit"]), 6)
+        if d.get("limit_remaining") is not None:
+            out["key_limit_remaining"] = round(float(d["limit_remaining"]), 6)
+        if "is_free_tier" in d:
+            out["is_free_tier"] = bool(d.get("is_free_tier"))
+
+    return out

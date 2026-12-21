@@ -1622,11 +1622,27 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/v1/ai/status":
             cur_env = read_env()
             key = cur_env.get("OPENROUTER_API_KEY", "").strip() or getattr(self.server, "openrouter_key", "")
-            model = cur_env.get("OPENROUTER_MODEL", "").strip() or getattr(self.server, "openrouter_model", ai_agent.DEFAULT_MODEL)
+            saved_model = self.server.store.get_setting("ai_model", "")
+            model = saved_model or cur_env.get("OPENROUTER_MODEL", "").strip() or getattr(self.server, "openrouter_model", ai_agent.DEFAULT_MODEL)
             return self.reply(200, {
                 "configured": bool(key),
                 "model": model,
                 "provider": "OpenRouter",
+            })
+        if path == "/api/v1/admin/ai-dashboard":
+            if not self.require_admin():
+                return
+            cur_env = read_env()
+            key = cur_env.get("OPENROUTER_API_KEY", "").strip() or getattr(self.server, "openrouter_key", "")
+            saved_model = self.server.store.get_setting("ai_model", "")
+            model = saved_model or cur_env.get("OPENROUTER_MODEL", "").strip() or getattr(self.server, "openrouter_model", ai_agent.DEFAULT_MODEL)
+            credits = ai_agent.get_account_credits(key) if key else {"ok": False, "error": "OPENROUTER_API_KEY não configurada."}
+            usage = self.server.store.get_ai_usage_summary()
+            return self.reply(200, {
+                "configured": bool(key),
+                "active_model": model,
+                "credits": credits,
+                "usage": usage,
             })
         if path == "/api/v1/types":
             return self.reply(200, TYPES)
@@ -1945,7 +1961,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.fail(400, "Conecte seu WhatsApp via QR Code antes de iniciar a campanha em segundo plano.")
             cur_env = read_env()
             or_key = cur_env.get("OPENROUTER_API_KEY", "").strip() or getattr(self.server, "openrouter_key", "")
-            or_model = cur_env.get("OPENROUTER_MODEL", "").strip() or getattr(self.server, "openrouter_model", ai_agent.DEFAULT_MODEL)
+            saved_model = self.server.store.get_setting("ai_model", "")
+            or_model = saved_model or cur_env.get("OPENROUTER_MODEL", "").strip() or getattr(self.server, "openrouter_model", ai_agent.DEFAULT_MODEL)
             camp = self.server.store.create_campaign(
                 owner,
                 str(body.get("name") or "Campanha WhatsApp"),
@@ -2096,6 +2113,21 @@ class Handler(BaseHTTPRequestHandler):
                     True, "", text, int(time.time()),
                 )
             return self.reply(200 if res.get("ok") else 400, res)
+        if path == "/api/v1/admin/ai-model":
+            if not self.require_admin():
+                return
+            body = self.body()
+            if body is _REPLIED:
+                return
+            if not isinstance(body, dict):
+                return self.fail(400, "Corpo JSON inválido.")
+            new_model = str(body.get("model") or "").strip()[:160]
+            if not new_model or "/" not in new_model:
+                return self.fail(422, "Informe um ID de modelo OpenRouter válido (ex.: qwen/qwen4-35b-a3b).")
+            self.server.store.set_setting("ai_model", new_model)
+            self.server.openrouter_model = new_model
+            log(f"Modelo OpenRouter atualizado pelo admin: {new_model}")
+            return self.reply(200, {"ok": True, "model": new_model})
         if path == "/api/v1/ai/analyze-lead":
             body = self.body()
             if body is _REPLIED:
@@ -2105,15 +2137,23 @@ class Handler(BaseHTTPRequestHandler):
             lead = body.get("lead")
             if not isinstance(lead, dict) or not str(lead.get("title") or "").strip():
                 return self.fail(422, "Informe os dados da empresa (lead.title) para análise.")
+            sess = self.current_session()
+            owner = sess["username"] if sess else "local"
             cur_env = read_env()
             api_key = cur_env.get("OPENROUTER_API_KEY", "").strip() or getattr(self.server, "openrouter_key", "")
-            default_model = cur_env.get("OPENROUTER_MODEL", "").strip() or getattr(self.server, "openrouter_model", ai_agent.DEFAULT_MODEL)
+            saved_model = self.server.store.get_setting("ai_model", "")
+            default_model = saved_model or cur_env.get("OPENROUTER_MODEL", "").strip() or getattr(self.server, "openrouter_model", ai_agent.DEFAULT_MODEL)
             model = str(body.get("model") or default_model).strip()
             offer = str(body.get("offer") or "").strip()
             tone = str(body.get("tone") or "consultivo").strip()
             referer = getattr(self.server, "frontend_url", "") or "http://localhost:3000"
             res = ai_agent.analyze_lead(api_key, model, lead, offer=offer, tone=tone, referer=referer)
-            if not res.get("ok"):
+            if res.get("ok"):
+                try:
+                    self.server.store.record_ai_usage(owner, "analyze_lead", res.get("model") or model, res.get("usage"))
+                except Exception:
+                    pass
+            else:
                 err_txt = res.get("error") or "Falha ao analisar empresa com OpenRouter."
                 log(f"OpenRouter erro: {err_txt}")
                 res["message"] = err_txt
@@ -2124,9 +2164,12 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if not isinstance(body, dict):
                 return self.fail(400, "Corpo JSON inválido.")
+            sess = self.current_session()
+            owner = sess["username"] if sess else "local"
             cur_env = read_env()
             api_key = cur_env.get("OPENROUTER_API_KEY", "").strip() or getattr(self.server, "openrouter_key", "")
-            default_model = cur_env.get("OPENROUTER_MODEL", "").strip() or getattr(self.server, "openrouter_model", ai_agent.DEFAULT_MODEL)
+            saved_model = self.server.store.get_setting("ai_model", "")
+            default_model = saved_model or cur_env.get("OPENROUTER_MODEL", "").strip() or getattr(self.server, "openrouter_model", ai_agent.DEFAULT_MODEL)
             model = str(body.get("model") or default_model).strip()
             contact_name = str(body.get("contact_name") or "Cliente").strip()
             messages = body.get("messages") if isinstance(body.get("messages"), list) else []
@@ -2138,7 +2181,12 @@ class Handler(BaseHTTPRequestHandler):
                 api_key, model, contact_name, messages,
                 offer=offer, goal=goal, tone=tone, referer=referer,
             )
-            if not res.get("ok"):
+            if res.get("ok"):
+                try:
+                    self.server.store.record_ai_usage(owner, "suggest_reply", res.get("model") or model, res.get("usage"))
+                except Exception:
+                    pass
+            else:
                 err_txt = res.get("error") or "Falha ao sugerir resposta com OpenRouter."
                 log(f"OpenRouter suggest-reply erro: {err_txt}")
                 res["message"] = err_txt

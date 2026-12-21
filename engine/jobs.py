@@ -460,6 +460,25 @@ class Store:
                 "UNIQUE(owner_user, phone_digits))"
             )
             self.db.execute("CREATE INDEX IF NOT EXISTS idx_bl_owner ON whatsapp_blacklist (owner_user)")
+            self.db.execute(
+                "CREATE TABLE IF NOT EXISTS app_settings ("
+                "setting_key TEXT PRIMARY KEY, "
+                "setting_value TEXT NOT NULL DEFAULT '', "
+                "updated_at TEXT NOT NULL DEFAULT '')"
+            )
+            self.db.execute(
+                "CREATE TABLE IF NOT EXISTS ai_usage_logs ("
+                "id TEXT PRIMARY KEY, "
+                "owner_user TEXT NOT NULL DEFAULT '', "
+                "action TEXT NOT NULL DEFAULT '', "
+                "model TEXT NOT NULL DEFAULT '', "
+                "prompt_tokens INTEGER NOT NULL DEFAULT 0, "
+                "completion_tokens INTEGER NOT NULL DEFAULT 0, "
+                "total_tokens INTEGER NOT NULL DEFAULT 0, "
+                "cost_usd REAL NOT NULL DEFAULT 0, "
+                "created_at TEXT NOT NULL DEFAULT '')"
+            )
+            self.db.execute("CREATE INDEX IF NOT EXISTS idx_ai_usage_owner ON ai_usage_logs (owner_user, created_at)")
         if self.pg and getattr(self.pg, "connected", False):
             self.hydrate_from_postgres()
 
@@ -505,6 +524,8 @@ class Store:
         pg_tasks = self.pg.fetch_crm_tasks()
         pg_tags = self.pg.fetch_contact_tags()
         pg_bl = self.pg.fetch_blacklist()
+        pg_settings = self.pg.fetch_settings()
+        pg_ai_usage = self.pg.fetch_ai_usage()
 
         leads_by_job = {}
         for l in pg_leads:
@@ -596,6 +617,21 @@ class Store:
                     "ON CONFLICT(owner_user, phone_digits) DO UPDATE SET "
                     "contact_name=excluded.contact_name, reason=excluded.reason, blocked_at=excluded.blocked_at",
                     (bl["owner_user"], bl["phone_digits"], bl["contact_name"], bl["reason"], bl["blocked_at"] or utc_now()),
+                )
+            for sk, sv in pg_settings.items():
+                self.db.execute(
+                    "INSERT INTO app_settings (setting_key, setting_value, updated_at) VALUES (?, ?, ?) "
+                    "ON CONFLICT(setting_key) DO UPDATE SET setting_value=excluded.setting_value, updated_at=excluded.updated_at",
+                    (sk, sv, utc_now()),
+                )
+            for u in pg_ai_usage:
+                self.db.execute(
+                    "INSERT OR IGNORE INTO ai_usage_logs "
+                    "(id, owner_user, action, model, prompt_tokens, completion_tokens, total_tokens, cost_usd, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (u["id"], u["owner_user"], u["action"], u["model"], int(u["prompt_tokens"] or 0),
+                     int(u["completion_tokens"] or 0), int(u["total_tokens"] or 0),
+                     float(u["cost_usd"] or 0.0), u["created_at"] or utc_now()),
                 )
             for j in pg_jobs:
                 j_leads = leads_by_job.get(j["id"], [])
@@ -1518,6 +1554,105 @@ class Store:
             for pd in removed:
                 self.pg.delete_blacklist(owner, pd)
         return len(removed) > 0
+
+    # ── Configurações globais (app_settings) ──
+    def get_setting(self, key, default=""):
+        with self.lock:
+            r = self.db.execute("SELECT setting_value FROM app_settings WHERE setting_key = ?", (key,)).fetchone()
+        return r[0] if (r and r[0]) else default
+
+    def set_setting(self, key, value):
+        now = utc_now()
+        val = str(value or "").strip()
+        with self.lock, self.db:
+            self.db.execute(
+                "INSERT INTO app_settings (setting_key, setting_value, updated_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(setting_key) DO UPDATE SET setting_value=excluded.setting_value, updated_at=excluded.updated_at",
+                (key, val, now),
+            )
+        if self.pg:
+            self.pg.sync_setting(key, val)
+        return val
+
+    # ── Registro e resumo de uso da IA (tokens e custo por usuário) ──
+    def record_ai_usage(self, owner_user, action, model, usage):
+        if not isinstance(usage, dict):
+            usage = {}
+        pt = int(usage.get("prompt_tokens") or 0)
+        ct = int(usage.get("completion_tokens") or 0)
+        tt = int(usage.get("total_tokens") or (pt + ct))
+        cost = float(usage.get("cost") or 0.0)
+        rec = {
+            "id": str(uuid.uuid4()),
+            "owner_user": (owner_user or "local").strip().lower(),
+            "action": str(action or "ai")[:40],
+            "model": str(model or "")[:160],
+            "prompt_tokens": pt,
+            "completion_tokens": ct,
+            "total_tokens": tt,
+            "cost_usd": cost,
+            "created_at": utc_now(),
+        }
+        with self.lock, self.db:
+            self.db.execute(
+                "INSERT INTO ai_usage_logs "
+                "(id, owner_user, action, model, prompt_tokens, completion_tokens, total_tokens, cost_usd, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (rec["id"], rec["owner_user"], rec["action"], rec["model"], pt, ct, tt, cost, rec["created_at"]),
+            )
+        if self.pg:
+            self.pg.sync_ai_usage(rec)
+        return rec
+
+    def get_ai_usage_summary(self):
+        with self.lock:
+            tot = self.db.execute(
+                "SELECT COUNT(*), COALESCE(SUM(prompt_tokens),0), COALESCE(SUM(completion_tokens),0), "
+                "COALESCE(SUM(total_tokens),0), COALESCE(SUM(cost_usd),0) FROM ai_usage_logs"
+            ).fetchone()
+            rows = self.db.execute(
+                "SELECT owner_user, COUNT(*), COALESCE(SUM(prompt_tokens),0), COALESCE(SUM(completion_tokens),0), "
+                "COALESCE(SUM(total_tokens),0), COALESCE(SUM(cost_usd),0), MAX(created_at) "
+                "FROM ai_usage_logs GROUP BY owner_user ORDER BY SUM(total_tokens) DESC"
+            ).fetchall()
+            recent = self.db.execute(
+                "SELECT owner_user, action, model, prompt_tokens, completion_tokens, total_tokens, cost_usd, created_at "
+                "FROM ai_usage_logs ORDER BY created_at DESC LIMIT 20"
+            ).fetchall()
+        return {
+            "totals": {
+                "requests": int(tot[0] or 0),
+                "prompt_tokens": int(tot[1] or 0),
+                "completion_tokens": int(tot[2] or 0),
+                "total_tokens": int(tot[3] or 0),
+                "cost_usd": round(float(tot[4] or 0.0), 6),
+            },
+            "by_user": [
+                {
+                    "owner_user": r[0] or "local",
+                    "requests": int(r[1] or 0),
+                    "prompt_tokens": int(r[2] or 0),
+                    "completion_tokens": int(r[3] or 0),
+                    "total_tokens": int(r[4] or 0),
+                    "cost_usd": round(float(r[5] or 0.0), 6),
+                    "last_used_at": r[6] or "",
+                }
+                for r in rows
+            ],
+            "recent": [
+                {
+                    "owner_user": r[0] or "local",
+                    "action": r[1] or "",
+                    "model": r[2] or "",
+                    "prompt_tokens": int(r[3] or 0),
+                    "completion_tokens": int(r[4] or 0),
+                    "total_tokens": int(r[5] or 0),
+                    "cost_usd": round(float(r[6] or 0.0), 6),
+                    "created_at": r[7] or "",
+                }
+                for r in recent
+            ],
+        }
 
 
 def public(job):

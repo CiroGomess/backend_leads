@@ -127,6 +127,10 @@ class CampaignRunner:
                     )
                     if ai_res.get("ok") and ai_res.get("mensagem"):
                         final_text = str(ai_res["mensagem"]).strip()
+                        try:
+                            self.store.record_ai_usage(owner, "campaign_ai", ai_res.get("model") or openrouter_model, ai_res.get("usage"))
+                        except Exception:
+                            pass
                 if not final_text:
                     final_text = _render_template(template, lead or {"title": title})
 
