@@ -581,16 +581,20 @@ def find_chats(base_url: str, apikey: str, instance: str) -> list[dict[str, Any]
                 continue
             last_msg_obj = item.get("lastMessage") if isinstance(item.get("lastMessage"), dict) else {}
             last_key = last_msg_obj.get("key") if isinstance(last_msg_obj.get("key"), dict) else {}
+            last_from_me = bool(last_key.get("fromMe"))
             last_text = _extract_message_text(last_msg_obj.get("message"))
             ts = int(last_msg_obj.get("messageTimestamp") or item.get("updatedAtTimestamp") or 0)
             updated_iso = str(item.get("updatedAt") or "")
+            chat_name = str(item.get("name") or item.get("pushName") or item.get("verifiedName") or "").strip()
+            if not chat_name and not last_from_me:
+                chat_name = str(last_msg_obj.get("pushName") or "").strip()
             chats.append({
                 "phone_digits": digits,
                 "remote_jid": jid if "@" in jid else f"{digits}@s.whatsapp.net",
-                "name": str(item.get("name") or item.get("pushName") or "").strip(),
+                "name": chat_name,
                 "avatar": str(item.get("profilePicUrl") or item.get("profilePictureUrl") or "").strip(),
                 "last_message": last_text,
-                "last_from_me": bool(last_key.get("fromMe")),
+                "last_from_me": last_from_me,
                 "timestamp": ts,
                 "updated_at": updated_iso,
                 "unread_count": int(item.get("unreadCount") or 0),
@@ -598,6 +602,59 @@ def find_chats(base_url: str, apikey: str, instance: str) -> list[dict[str, Any]
         return chats
     except Exception:
         return []
+
+
+_CONTACTS_CACHE: dict[str, tuple[float, dict[str, dict[str, str]]]] = {}
+
+
+def find_contacts(base_url: str, apikey: str, instance: str, ttl: int = 60) -> dict[str, dict[str, str]]:
+    """Busca agenda/contatos salvos na Evolution API (`POST /chat/findContacts/{instance}`) com cache curto."""
+    import time as _time
+    url = clean_url(base_url)
+    key = (apikey or "").strip()
+    inst = (instance or "").strip()
+    if not (url and key and inst):
+        return {}
+    now = _time.time()
+    cached = _CONTACTS_CACHE.get(inst)
+    if cached and (now - cached[0]) < ttl:
+        return cached[1]
+    contacts: dict[str, dict[str, str]] = {}
+    try:
+        code, data = _req("POST", f"{url}/chat/findContacts/{urllib.parse.quote(inst)}", key, {})
+        if code in (200, 201) and isinstance(data, list):
+            for item in data:
+                if not isinstance(item, dict):
+                    continue
+                jid = str(item.get("remoteJid") or item.get("id") or "")
+                digits = _jid_to_digits(jid)
+                if not digits:
+                    continue
+                ckey = canonical_phone_key(digits)
+                cname = str(
+                    item.get("name")
+                    or item.get("pushName")
+                    or item.get("verifiedName")
+                    or ""
+                ).strip()
+                # Ignora se o "nome" for apenas o próprio telefone/JID
+                if cname and (cname.endswith("@s.whatsapp.net") or re.sub(r"\D", "", cname) == digits):
+                    cname = ""
+                avatar = str(item.get("profilePicUrl") or item.get("profilePictureUrl") or "").strip()
+                prev = contacts.get(ckey)
+                if not prev:
+                    contacts[ckey] = {"name": cname, "avatar": avatar}
+                else:
+                    if cname and not prev["name"]:
+                        prev["name"] = cname
+                    if avatar and not prev["avatar"]:
+                        prev["avatar"] = avatar
+    except Exception:
+        pass
+    if len(_CONTACTS_CACHE) > 30:
+        _CONTACTS_CACHE.clear()
+    _CONTACTS_CACHE[inst] = (now, contacts)
+    return contacts
 
 
 def find_messages(base_url: str, apikey: str, instance: str, phone: str, limit: int = 80) -> list[dict[str, Any]]:

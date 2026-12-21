@@ -1386,16 +1386,20 @@ class Handler(BaseHTTPRequestHandler):
             sent_map = self.server.store.list_whatsapp_sent(owner)
             db_summaries = self.server.store.list_whatsapp_message_summaries(owner)
             evo_chats = evolution.find_chats(url, key, inst) if st.get("conectado") else []
+            contacts_map = evolution.find_contacts(url, key, inst) if st.get("conectado") else {}
             merged = {}
 
             def _get_or_init(digits, default_name="", is_lead=False, job_id="", avatar=""):
                 ckey = evolution.canonical_phone_key(digits)
+                cinfo = contacts_map.get(ckey) or {}
+                eff_name = (default_name or "").strip() or cinfo.get("name") or ""
+                eff_avatar = (avatar or "").strip() or cinfo.get("avatar") or ""
                 if ckey not in merged:
                     merged[ckey] = {
                         "phone_digits": digits,
                         "phone_display": evolution.format_phone_br(digits),
-                        "name": default_name or evolution.format_phone_br(digits),
-                        "avatar": avatar or "",
+                        "name": eff_name or evolution.format_phone_br(digits),
+                        "avatar": eff_avatar,
                         "is_lead": is_lead,
                         "job_id": job_id,
                         "last_message": "",
@@ -1408,10 +1412,10 @@ class Handler(BaseHTTPRequestHandler):
                         merged[ckey]["is_lead"] = True
                         if job_id:
                             merged[ckey]["job_id"] = job_id
-                    if default_name and (not merged[ckey]["name"] or merged[ckey]["name"] == merged[ckey]["phone_display"]):
-                        merged[ckey]["name"] = default_name
-                    if avatar and not merged[ckey]["avatar"]:
-                        merged[ckey]["avatar"] = avatar
+                    if eff_name and (not merged[ckey]["name"] or merged[ckey]["name"] == merged[ckey]["phone_display"]):
+                        merged[ckey]["name"] = eff_name
+                    if eff_avatar and not merged[ckey]["avatar"]:
+                        merged[ckey]["avatar"] = eff_avatar
                 return merged[ckey]
 
             for digits, rec in sent_map.items():
