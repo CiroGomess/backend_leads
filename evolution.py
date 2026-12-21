@@ -624,6 +624,62 @@ def find_messages(base_url: str, apikey: str, instance: str, phone: str, limit: 
 
 
 _PIC_CACHE: dict[str, str] = {}
+_MEDIA_CACHE: dict[str, dict[str, str]] = {}
+
+
+def get_media_base64(base_url: str, apikey: str, instance: str, msg_id: str,
+                     phone: str = "", from_me: bool = False) -> dict[str, Any]:
+    """Baixa o conteúdo base64 de uma mensagem de mídia (áudio, imagem, vídeo) via Evolution API v2."""
+    url = clean_url(base_url)
+    key = (apikey or "").strip()
+    inst = (instance or "").strip()
+    mid = (msg_id or "").strip()
+    if not (url and key and inst and mid):
+        return {"ok": False, "message": "Dados insuficientes para carregar mídia."}
+    ck = f"{inst}:{mid}"
+    if ck in _MEDIA_CACHE:
+        return {"ok": True, **_MEDIA_CACHE[ck]}
+
+    candidates: list[dict[str, Any]] = []
+    variants = phone_variants_br(phone) if phone else []
+    for v in variants:
+        candidates.append({
+            "message": {"key": {"id": mid, "remoteJid": f"{v}@s.whatsapp.net", "fromMe": bool(from_me)}},
+            "convertToMp4": False,
+        })
+    candidates.append({
+        "message": {"key": {"id": mid}},
+        "convertToMp4": False,
+    })
+
+    last_err = ""
+    for payload in candidates:
+        try:
+            code, data = _req(
+                "POST",
+                f"{url}/chat/getBase64FromMediaMessage/{urllib.parse.quote(inst)}",
+                key,
+                payload,
+            )
+            if code in (200, 201) and isinstance(data, dict):
+                b64 = str(data.get("base64") or "").strip()
+                if b64:
+                    mime = str(data.get("mimetype") or data.get("mimeType") or "audio/ogg").strip()
+                    if b64.startswith("data:"):
+                        data_url = b64
+                    else:
+                        data_url = f"data:{mime};base64,{b64}"
+                    res_obj = {"data_url": data_url, "mimetype": mime}
+                    if len(_MEDIA_CACHE) > 60:
+                        _MEDIA_CACHE.clear()
+                    _MEDIA_CACHE[ck] = res_obj
+                    return {"ok": True, **res_obj}
+            else:
+                last_err = f"HTTP {code}"
+        except Exception as e:
+            last_err = _err_detail(e)
+            continue
+    return {"ok": False, "message": f"Não foi possível carregar a mídia do WhatsApp ({last_err or 'indisponível'})."}
 
 
 def fetch_profile_pic(base_url: str, apikey: str, instance: str, phone: str) -> str:

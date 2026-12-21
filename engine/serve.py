@@ -1502,6 +1502,18 @@ class Handler(BaseHTTPRequestHandler):
                         "push_name": "",
                     }]
             return self.reply(200, {"phone_digits": digits, "messages": msgs})
+        if path == "/api/v1/whatsapp/media":
+            qs = urllib.parse.parse_qs(query)
+            msg_id = (qs.get("msg_id") or [""])[0].strip()
+            raw_phone = (qs.get("phone") or [""])[0].strip()
+            from_me = (qs.get("from_me") or ["0"])[0].strip() in ("1", "true", "True")
+            if not msg_id:
+                return self.fail(400, "Informe msg_id para carregar a mídia.")
+            url, key, inst = self.evo_config()
+            if not (url and key and inst):
+                return self.fail(400, "WhatsApp não conectado.")
+            res = evolution.get_media_base64(url, key, inst, msg_id, phone=raw_phone, from_me=from_me)
+            return self.reply(200 if res.get("ok") else 404, res)
         if path == "/api/v1/whatsapp/unread":
             sess = self.current_session()
             owner = sess["username"] if sess else "local"
