@@ -202,6 +202,34 @@ PG_SCHEMA_STATEMENTS = [
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_wa_msg_owner_phone ON whatsapp_messages (owner_user, phone_digits, msg_timestamp)",
+    """
+    CREATE TABLE IF NOT EXISTS crm_deals (
+        id BIGSERIAL PRIMARY KEY,
+        owner_user VARCHAR(60) NOT NULL DEFAULT '',
+        phone_digits VARCHAR(32) NOT NULL,
+        company_name VARCHAR(240) NOT NULL DEFAULT '',
+        category VARCHAR(160) NOT NULL DEFAULT '',
+        stage VARCHAR(32) NOT NULL DEFAULT 'abordado',
+        deal_value NUMERIC(12,2) NOT NULL DEFAULT 0,
+        notes TEXT NOT NULL DEFAULT '',
+        last_contact_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        UNIQUE (owner_user, phone_digits)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_crm_deals_owner ON crm_deals (owner_user, stage)",
+    """
+    CREATE TABLE IF NOT EXISTS quick_replies (
+        id TEXT PRIMARY KEY,
+        owner_user VARCHAR(60) NOT NULL DEFAULT '',
+        shortcut VARCHAR(40) NOT NULL,
+        title VARCHAR(120) NOT NULL DEFAULT '',
+        content TEXT NOT NULL DEFAULT '',
+        criado_em TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        UNIQUE (owner_user, shortcut)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_quick_replies_owner ON quick_replies (owner_user)",
 ]
 
 
@@ -701,6 +729,153 @@ class PostgresSync:
                 conn.close()
         except Exception as e:
             self.log(f"aviso fetch_whatsapp_messages PostgreSQL: {type(e).__name__}: {e}")
+            return []
+
+    def sync_crm_deal(self, d: dict):
+        if not self.connected or not d.get("phone_digits"):
+            return
+        try:
+            conn = self._connect()
+            try:
+                with conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            """
+                            INSERT INTO crm_deals
+                                (owner_user, phone_digits, company_name, category, stage, deal_value, notes, last_contact_at, updated_at)
+                            VALUES (%s, %s, %s, %s, %s, %s, %s, COALESCE(%s::timestamptz, NOW()), NOW())
+                            ON CONFLICT (owner_user, phone_digits) DO UPDATE SET
+                                company_name = CASE WHEN EXCLUDED.company_name <> '' THEN EXCLUDED.company_name ELSE crm_deals.company_name END,
+                                category = CASE WHEN EXCLUDED.category <> '' THEN EXCLUDED.category ELSE crm_deals.category END,
+                                stage = EXCLUDED.stage,
+                                deal_value = EXCLUDED.deal_value,
+                                notes = EXCLUDED.notes,
+                                last_contact_at = EXCLUDED.last_contact_at,
+                                updated_at = NOW()
+                            """,
+                            ((d.get("owner_user") or "").lower(), d["phone_digits"][:32],
+                             (d.get("company_name") or "")[:240], (d.get("category") or "")[:160],
+                             (d.get("stage") or "abordado")[:32], float(d.get("deal_value") or 0),
+                             (d.get("notes") or "")[:4000], d.get("last_contact_at") or None),
+                        )
+            finally:
+                conn.close()
+        except Exception:
+            pass
+
+    def delete_crm_deal(self, owner_user: str, phone_digits: str):
+        if not self.connected or not phone_digits:
+            return
+        try:
+            conn = self._connect()
+            try:
+                with conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            "DELETE FROM crm_deals WHERE LOWER(owner_user) = LOWER(%s) AND phone_digits = %s",
+                            (owner_user or "", phone_digits[:32]),
+                        )
+            finally:
+                conn.close()
+        except Exception:
+            pass
+
+    def fetch_crm_deals(self) -> list[dict]:
+        if not self.connected:
+            return []
+        try:
+            conn = self._connect()
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT owner_user, phone_digits, company_name, category, stage, deal_value, notes, last_contact_at, updated_at "
+                        "FROM crm_deals ORDER BY updated_at DESC"
+                    )
+                    out = []
+                    for r in cur.fetchall():
+                        lc = r[7].isoformat(timespec="seconds") if hasattr(r[7], "isoformat") else str(r[7] or "")
+                        up = r[8].isoformat(timespec="seconds") if hasattr(r[8], "isoformat") else str(r[8] or "")
+                        out.append({
+                            "owner_user": str(r[0] or ""),
+                            "phone_digits": str(r[1] or ""),
+                            "company_name": str(r[2] or ""),
+                            "category": str(r[3] or ""),
+                            "stage": str(r[4] or "abordado"),
+                            "deal_value": float(r[5] or 0),
+                            "notes": str(r[6] or ""),
+                            "last_contact_at": lc,
+                            "updated_at": up,
+                        })
+                    return out
+            finally:
+                conn.close()
+        except Exception as e:
+            self.log(f"aviso fetch_crm_deals PostgreSQL: {type(e).__name__}: {e}")
+            return []
+
+    def sync_quick_reply(self, qr: dict):
+        if not self.connected or not qr.get("id"):
+            return
+        try:
+            conn = self._connect()
+            try:
+                with conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            """
+                            INSERT INTO quick_replies (id, owner_user, shortcut, title, content)
+                            VALUES (%s, %s, %s, %s, %s)
+                            ON CONFLICT (owner_user, shortcut) DO UPDATE SET
+                                title = EXCLUDED.title,
+                                content = EXCLUDED.content
+                            """,
+                            (qr["id"], (qr.get("owner_user") or "").lower(), qr["shortcut"][:40],
+                             (qr.get("title") or "")[:120], (qr.get("content") or "")[:3000]),
+                        )
+            finally:
+                conn.close()
+        except Exception:
+            pass
+
+    def delete_quick_reply(self, owner_user: str, qid: str):
+        if not self.connected or not qid:
+            return
+        try:
+            conn = self._connect()
+            try:
+                with conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            "DELETE FROM quick_replies WHERE LOWER(owner_user) = LOWER(%s) AND id = %s",
+                            (owner_user or "", qid),
+                        )
+            finally:
+                conn.close()
+        except Exception:
+            pass
+
+    def fetch_quick_replies(self) -> list[dict]:
+        if not self.connected:
+            return []
+        try:
+            conn = self._connect()
+            try:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT id, owner_user, shortcut, title, content FROM quick_replies ORDER BY shortcut ASC")
+                    return [
+                        {
+                            "id": str(r[0]),
+                            "owner_user": str(r[1] or ""),
+                            "shortcut": str(r[2] or ""),
+                            "title": str(r[3] or ""),
+                            "content": str(r[4] or ""),
+                        }
+                        for r in cur.fetchall()
+                    ]
+            finally:
+                conn.close()
+        except Exception as e:
+            self.log(f"aviso fetch_quick_replies PostgreSQL: {type(e).__name__}: {e}")
             return []
 
 

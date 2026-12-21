@@ -580,3 +580,85 @@ def fetch_profile_pic(base_url: str, apikey: str, instance: str, phone: str) -> 
         _PIC_CACHE.clear()
     _PIC_CACHE[ck] = pic
     return pic
+
+
+def check_whatsapp_numbers(base_url: str, apikey: str, instance: str, phones: list[str]) -> dict[str, Any]:
+    """Valida em lote quais telefones possuem conta ativa no WhatsApp (`POST /chat/whatsappNumbers/{instance}`)."""
+    url = clean_url(base_url)
+    key = (apikey or "").strip()
+    inst = (instance or "").strip()
+    if not (url and key and inst):
+        return {"ok": False, "error": "WhatsApp não conectado na Evolution API.", "results": {}}
+    normalized = []
+    seen = set()
+    for p in phones or []:
+        d = normalize_whatsapp_number(str(p or ""))
+        if len(d) >= 10 and d not in seen:
+            seen.add(d)
+            normalized.append(d)
+    if not normalized:
+        return {"ok": True, "results": {}}
+    results: dict[str, bool] = {}
+    # Valida em blocos de até 50 números por requisição
+    for start in range(0, len(normalized), 50):
+        chunk = normalized[start:start + 50]
+        try:
+            code, data = _req(
+                "POST",
+                f"{url}/chat/whatsappNumbers/{urllib.parse.quote(inst)}",
+                key,
+                {"numbers": chunk},
+            )
+            if code in (200, 201) and isinstance(data, list):
+                for item in data:
+                    if not isinstance(item, dict):
+                        continue
+                    num = normalize_whatsapp_number(str(item.get("number") or item.get("jid") or ""))
+                    if num:
+                        results[num] = bool(item.get("exists"))
+            elif code not in (200, 201):
+                return {"ok": False, "error": f"Evolution API retornou HTTP {code} ao validar números.", "results": results}
+        except Exception as e:
+            return {"ok": False, "error": f"Erro ao validar números: {_err_detail(e)}", "results": results}
+    return {"ok": True, "results": results}
+
+
+def send_media(base_url: str, apikey: str, instance: str, phone: str,
+               media_base64: str, mediatype: str = "image", mimetype: str = "image/png",
+               filename: str = "arquivo", caption: str = "") -> dict[str, Any]:
+    """Envia imagem, PDF/documento ou vídeo via Evolution API (`POST /message/sendMedia/{instance}`)."""
+    url = clean_url(base_url)
+    key = (apikey or "").strip()
+    inst = (instance or "").strip()
+    number = normalize_whatsapp_number(phone)
+    if not (url and key and inst):
+        return {"ok": False, "message": "WhatsApp não conectado."}
+    if len(number) < 10:
+        return {"ok": False, "message": "Número de telefone inválido."}
+    raw_b64 = (media_base64 or "").strip()
+    if "," in raw_b64 and raw_b64.startswith("data:"):
+        raw_b64 = raw_b64.split(",", 1)[1]
+    if not raw_b64:
+        return {"ok": False, "message": "Arquivo vazio."}
+    mtype = mediatype if mediatype in ("image", "document", "video") else "document"
+    payload = {
+        "number": number,
+        "mediatype": mtype,
+        "mimetype": mimetype or ("image/png" if mtype == "image" else "application/pdf"),
+        "caption": (caption or "").strip(),
+        "media": raw_b64,
+        "fileName": (filename or "arquivo").strip()[:120],
+    }
+    try:
+        code, data = _req("POST", f"{url}/message/sendMedia/{urllib.parse.quote(inst)}", key, payload)
+        if code in (200, 201):
+            msg_id = ""
+            if isinstance(data, dict) and isinstance(data.get("key"), dict):
+                msg_id = str(data["key"].get("id") or "")
+            return {"ok": True, "phone": number, "msg_id": msg_id, "message": "Mídia enviada com sucesso."}
+        detail = ""
+        if isinstance(data, dict):
+            detail = str(data.get("message") or data.get("error") or data.get("raw") or "")[:160]
+        return {"ok": False, "phone": number, "message": f"Falha ao enviar mídia (HTTP {code}){': ' + detail if detail else ''}."}
+    except Exception as e:
+        return {"ok": False, "phone": number, "message": f"Erro de conexão: {_err_detail(e)}"}

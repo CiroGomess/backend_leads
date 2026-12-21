@@ -382,6 +382,50 @@ class Store:
                 "UNIQUE(owner_user, msg_id))"
             )
             self.db.execute("CREATE INDEX IF NOT EXISTS idx_wa_msg_owner ON whatsapp_messages (owner_user, phone_digits)")
+            self.db.execute(
+                "CREATE TABLE IF NOT EXISTS crm_deals ("
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                "owner_user TEXT NOT NULL DEFAULT '', "
+                "phone_digits TEXT NOT NULL, "
+                "company_name TEXT NOT NULL DEFAULT '', "
+                "category TEXT NOT NULL DEFAULT '', "
+                "stage TEXT NOT NULL DEFAULT 'abordado', "
+                "deal_value REAL NOT NULL DEFAULT 0, "
+                "notes TEXT NOT NULL DEFAULT '', "
+                "last_contact_at TEXT NOT NULL DEFAULT '', "
+                "updated_at TEXT NOT NULL DEFAULT '', "
+                "UNIQUE(owner_user, phone_digits))"
+            )
+            self.db.execute("CREATE INDEX IF NOT EXISTS idx_crm_owner ON crm_deals (owner_user, stage)")
+            self.db.execute(
+                "CREATE TABLE IF NOT EXISTS quick_replies ("
+                "id TEXT PRIMARY KEY, "
+                "owner_user TEXT NOT NULL DEFAULT '', "
+                "shortcut TEXT NOT NULL, "
+                "title TEXT NOT NULL DEFAULT '', "
+                "content TEXT NOT NULL DEFAULT '', "
+                "UNIQUE(owner_user, shortcut))"
+            )
+            self.db.execute("CREATE INDEX IF NOT EXISTS idx_qr_owner ON quick_replies (owner_user)")
+            self.db.execute(
+                "CREATE TABLE IF NOT EXISTS whatsapp_campaigns ("
+                "id TEXT PRIMARY KEY, "
+                "owner_user TEXT NOT NULL DEFAULT '', "
+                "name TEXT NOT NULL DEFAULT '', "
+                "status TEXT NOT NULL DEFAULT 'working', "
+                "config_json TEXT NOT NULL DEFAULT '{}', "
+                "targets_json TEXT NOT NULL DEFAULT '[]', "
+                "total INTEGER NOT NULL DEFAULT 0, "
+                "done INTEGER NOT NULL DEFAULT 0, "
+                "sent_ok INTEGER NOT NULL DEFAULT 0, "
+                "failed INTEGER NOT NULL DEFAULT 0, "
+                "batch_cur INTEGER NOT NULL DEFAULT 1, "
+                "batch_total INTEGER NOT NULL DEFAULT 1, "
+                "status_text TEXT NOT NULL DEFAULT '', "
+                "created_at TEXT NOT NULL DEFAULT '', "
+                "updated_at TEXT NOT NULL DEFAULT '')"
+            )
+            self.db.execute("CREATE INDEX IF NOT EXISTS idx_camp_owner ON whatsapp_campaigns (owner_user)")
         if self.pg and getattr(self.pg, "connected", False):
             self.hydrate_from_postgres()
 
@@ -422,6 +466,8 @@ class Store:
         pg_dispatches = self.pg.fetch_whatsapp_dispatches()
         pg_instances = self.pg.fetch_whatsapp_instances()
         pg_messages = self.pg.fetch_whatsapp_messages()
+        pg_deals = self.pg.fetch_crm_deals()
+        pg_qrs = self.pg.fetch_quick_replies()
 
         leads_by_job = {}
         for l in pg_leads:
@@ -475,6 +521,22 @@ class Store:
                     "ON CONFLICT(owner_user, msg_id) DO UPDATE SET text=excluded.text, timestamp=MAX(whatsapp_messages.timestamp, excluded.timestamp)",
                     (m["owner_user"], m["instance_name"], m["phone_digits"], m["msg_id"],
                      1 if m["from_me"] else 0, m["push_name"], m["text"], int(m["timestamp"] or 0)),
+                )
+            for dl in pg_deals:
+                self.db.execute(
+                    "INSERT INTO crm_deals (owner_user, phone_digits, company_name, category, stage, deal_value, notes, last_contact_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                    "ON CONFLICT(owner_user, phone_digits) DO UPDATE SET "
+                    "company_name=excluded.company_name, category=excluded.category, stage=excluded.stage, "
+                    "deal_value=excluded.deal_value, notes=excluded.notes, last_contact_at=excluded.last_contact_at, updated_at=excluded.updated_at",
+                    (dl["owner_user"], dl["phone_digits"], dl["company_name"], dl["category"], dl["stage"],
+                     float(dl.get("deal_value") or 0), dl["notes"], dl["last_contact_at"] or utc_now(), dl["updated_at"] or utc_now()),
+                )
+            for qr in pg_qrs:
+                self.db.execute(
+                    "INSERT INTO quick_replies (id, owner_user, shortcut, title, content) VALUES (?, ?, ?, ?, ?) "
+                    "ON CONFLICT(owner_user, shortcut) DO UPDATE SET title=excluded.title, content=excluded.content",
+                    (qr["id"], qr["owner_user"], qr["shortcut"], qr["title"], qr["content"]),
                 )
             for j in pg_jobs:
                 j_leads = leads_by_job.get(j["id"], [])
@@ -954,6 +1016,252 @@ class Store:
                 "push_name": r[4] or "",
             }
         return out
+
+    # ── CRM Deals (Funil Kanban + Follow-up) ──
+    CRM_STAGES = ("novo", "abordado", "respondeu", "reuniao", "proposta", "fechado", "perdido")
+
+    def list_crm_deals(self, owner_user):
+        owner = (owner_user or "").strip().lower()
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT phone_digits, company_name, category, stage, deal_value, notes, last_contact_at, updated_at "
+                "FROM crm_deals WHERE owner_user = ? COLLATE NOCASE ORDER BY updated_at DESC",
+                (owner,),
+            ).fetchall()
+        return [
+            {
+                "phone_digits": r[0],
+                "company_name": r[1],
+                "category": r[2],
+                "stage": r[3] if r[3] in self.CRM_STAGES else "abordado",
+                "deal_value": float(r[4] or 0),
+                "notes": r[5] or "",
+                "last_contact_at": r[6] or "",
+                "updated_at": r[7] or "",
+            }
+            for r in rows
+        ]
+
+    def upsert_crm_deal(self, owner_user, phone_digits, company_name="", category="", stage="abordado",
+                        deal_value=None, notes=None, touch_contact=False):
+        owner = (owner_user or "").strip().lower()
+        if not phone_digits:
+            return None
+        stage = stage if stage in self.CRM_STAGES else "abordado"
+        now = utc_now()
+        with self.lock, self.db:
+            cur = self.db.execute(
+                "SELECT company_name, category, stage, deal_value, notes, last_contact_at FROM crm_deals "
+                "WHERE owner_user = ? COLLATE NOCASE AND phone_digits = ?",
+                (owner, phone_digits),
+            ).fetchone()
+            if cur:
+                eff_name = (company_name or "").strip() or cur[0]
+                eff_cat = (category or "").strip() or cur[1]
+                eff_val = float(deal_value) if deal_value is not None else float(cur[3] or 0)
+                eff_notes = str(notes) if notes is not None else (cur[4] or "")
+                eff_lc = now if touch_contact else (cur[5] or now)
+                self.db.execute(
+                    "UPDATE crm_deals SET company_name=?, category=?, stage=?, deal_value=?, notes=?, last_contact_at=?, updated_at=? "
+                    "WHERE owner_user = ? COLLATE NOCASE AND phone_digits = ?",
+                    (eff_name[:240], eff_cat[:160], stage, eff_val, eff_notes[:4000], eff_lc, now, owner, phone_digits),
+                )
+            else:
+                eff_name = (company_name or "").strip() or phone_digits
+                eff_cat = (category or "").strip()
+                eff_val = float(deal_value or 0)
+                eff_notes = str(notes or "")
+                eff_lc = now
+                self.db.execute(
+                    "INSERT INTO crm_deals (owner_user, phone_digits, company_name, category, stage, deal_value, notes, last_contact_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (owner, phone_digits, eff_name[:240], eff_cat[:160], stage, eff_val, eff_notes[:4000], eff_lc, now),
+                )
+        deal = {
+            "owner_user": owner,
+            "phone_digits": phone_digits,
+            "company_name": eff_name,
+            "category": eff_cat,
+            "stage": stage,
+            "deal_value": eff_val,
+            "notes": eff_notes,
+            "last_contact_at": eff_lc,
+            "updated_at": now,
+        }
+        if self.pg:
+            self.pg.sync_crm_deal(deal)
+        return deal
+
+    def auto_advance_crm_stage(self, owner_user, phone_digits, target_stage, company_name="", category=""):
+        """Avança o lead no funil automaticamente (ex.: disparo -> abordado; resposta -> respondeu) sem regredir etapas manuais."""
+        owner = (owner_user or "").strip().lower()
+        if not phone_digits or target_stage not in self.CRM_STAGES:
+            return
+        rank = {"novo": 0, "abordado": 1, "respondeu": 2, "reuniao": 3, "proposta": 4, "fechado": 5, "perdido": 6}
+        with self.lock:
+            cur = self.db.execute(
+                "SELECT stage FROM crm_deals WHERE owner_user = ? COLLATE NOCASE AND phone_digits = ?",
+                (owner, phone_digits),
+            ).fetchone()
+        if cur and rank.get(cur[0], 0) >= rank.get(target_stage, 0):
+            # Apenas atualiza last_contact_at sem regredir a etapa que o usuário já moveu
+            self.upsert_crm_deal(owner, phone_digits, company_name=company_name, category=category,
+                                 stage=cur[0], touch_contact=True)
+            return
+        self.upsert_crm_deal(owner, phone_digits, company_name=company_name, category=category,
+                             stage=target_stage, touch_contact=True)
+
+    def delete_crm_deal(self, owner_user, phone_digits):
+        owner = (owner_user or "").strip().lower()
+        with self.lock, self.db:
+            cur = self.db.execute(
+                "DELETE FROM crm_deals WHERE owner_user = ? COLLATE NOCASE AND phone_digits = ?",
+                (owner, phone_digits),
+            )
+        if self.pg:
+            self.pg.delete_crm_deal(owner, phone_digits)
+        return cur.rowcount > 0
+
+    # ── Quick Replies (Atalhos / no Chat) ──
+    DEFAULT_QUICK_REPLIES = (
+        ("portfolio", "Enviar portfólio", "Preparei alguns exemplos reais de sites e resultados que já entregamos para empresas do seu segmento. Posso te enviar o link aqui agora?"),
+        ("agenda", "Agendar conversa rápida", "Que tal marcarmos uma conversa rápida de 10 minutos hoje ou amanhã para eu te mostrar como ficaria o projeto da sua empresa? Qual horário fica melhor para você?"),
+        ("preco", "Falar sobre investimento", "O investimento depende do formato ideal para o momento da empresa, mas temos planos bem acessíveis com entrega rápida. Posso te fazer 2 perguntas rápidas para passar o valor exato?"),
+    )
+
+    def list_quick_replies(self, owner_user):
+        owner = (owner_user or "").strip().lower()
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT id, shortcut, title, content FROM quick_replies WHERE owner_user = ? COLLATE NOCASE ORDER BY shortcut ASC",
+                (owner,),
+            ).fetchall()
+        if not rows:
+            for sc, title, content in self.DEFAULT_QUICK_REPLIES:
+                self.upsert_quick_reply(owner, sc, title, content)
+            with self.lock:
+                rows = self.db.execute(
+                    "SELECT id, shortcut, title, content FROM quick_replies WHERE owner_user = ? COLLATE NOCASE ORDER BY shortcut ASC",
+                    (owner,),
+                ).fetchall()
+        return [{"id": r[0], "shortcut": r[1], "title": r[2], "content": r[3]} for r in rows]
+
+    def upsert_quick_reply(self, owner_user, shortcut, title, content):
+        owner = (owner_user or "").strip().lower()
+        sc = re.sub(r"[^a-z0-9_-]+", "", (shortcut or "").strip().lower().lstrip("/"))[:36]
+        if not sc or not (content or "").strip():
+            raise ValueError("Informe um atalho válido e o texto da resposta rápida.")
+        qid = str(uuid.uuid4())
+        clean_title = (title or sc).strip()[:120]
+        clean_content = str(content).strip()[:3000]
+        with self.lock, self.db:
+            existing = self.db.execute(
+                "SELECT id FROM quick_replies WHERE owner_user = ? COLLATE NOCASE AND shortcut = ?",
+                (owner, sc),
+            ).fetchone()
+            if existing:
+                qid = existing[0]
+                self.db.execute(
+                    "UPDATE quick_replies SET title = ?, content = ? WHERE id = ?",
+                    (clean_title, clean_content, qid),
+                )
+            else:
+                self.db.execute(
+                    "INSERT INTO quick_replies (id, owner_user, shortcut, title, content) VALUES (?, ?, ?, ?, ?)",
+                    (qid, owner, sc, clean_title, clean_content),
+                )
+        rec = {"id": qid, "owner_user": owner, "shortcut": sc, "title": clean_title, "content": clean_content}
+        if self.pg:
+            self.pg.sync_quick_reply(rec)
+        return rec
+
+    def delete_quick_reply(self, owner_user, qid):
+        owner = (owner_user or "").strip().lower()
+        with self.lock, self.db:
+            cur = self.db.execute(
+                "DELETE FROM quick_replies WHERE owner_user = ? COLLATE NOCASE AND id = ?",
+                (owner, qid),
+            )
+        if self.pg:
+            self.pg.delete_quick_reply(owner, qid)
+        return cur.rowcount > 0
+
+    # ── Campanhas WhatsApp em segundo plano ──
+    def create_campaign(self, owner_user, name, config, targets):
+        owner = (owner_user or "").strip().lower()
+        cid = str(uuid.uuid4())
+        now = utc_now()
+        total = len(targets)
+        bsize = max(1, int(config.get("batch_size") or 10))
+        btotal = math.ceil(total / bsize) if (config.get("use_batches") and total > bsize) else 1
+        with self.lock, self.db:
+            self.db.execute(
+                "INSERT INTO whatsapp_campaigns "
+                "(id, owner_user, name, status, config_json, targets_json, total, done, sent_ok, failed, batch_cur, batch_total, status_text, created_at, updated_at) "
+                "VALUES (?, ?, ?, 'working', ?, ?, ?, 0, 0, 0, 1, ?, 'Na fila de disparo…', ?, ?)",
+                (cid, owner, (name or "Campanha WhatsApp")[:160], json.dumps(config, ensure_ascii=False),
+                 json.dumps(targets, ensure_ascii=False), total, btotal, now, now),
+            )
+        return self.get_campaign(cid)
+
+    @staticmethod
+    def _campaign_row(r):
+        return {
+            "id": r[0], "owner_user": r[1], "name": r[2], "status": r[3],
+            "config": json.loads(r[4] or "{}"), "total": int(r[5] or 0),
+            "done": int(r[6] or 0), "sent_ok": int(r[7] or 0), "failed": int(r[8] or 0),
+            "batch_cur": int(r[9] or 1), "batch_total": int(r[10] or 1),
+            "status_text": r[11] or "", "created_at": r[12] or "", "updated_at": r[13] or "",
+        }
+
+    def get_campaign(self, cid):
+        with self.lock:
+            r = self.db.execute(
+                "SELECT id, owner_user, name, status, config_json, total, done, sent_ok, failed, batch_cur, batch_total, status_text, created_at, updated_at "
+                "FROM whatsapp_campaigns WHERE id = ?",
+                (cid,),
+            ).fetchone()
+        return self._campaign_row(r) if r else None
+
+    def get_campaign_targets(self, cid):
+        with self.lock:
+            r = self.db.execute("SELECT targets_json FROM whatsapp_campaigns WHERE id = ?", (cid,)).fetchone()
+        return json.loads(r[0] or "[]") if r else []
+
+    def list_campaigns(self, owner_user):
+        owner = (owner_user or "").strip().lower()
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT id, owner_user, name, status, config_json, total, done, sent_ok, failed, batch_cur, batch_total, status_text, created_at, updated_at "
+                "FROM whatsapp_campaigns WHERE owner_user = ? COLLATE NOCASE ORDER BY created_at DESC LIMIT 20",
+                (owner,),
+            ).fetchall()
+        return [self._campaign_row(r) for r in rows]
+
+    def update_campaign(self, cid, **fields_kw):
+        allowed = {"status", "done", "sent_ok", "failed", "batch_cur", "batch_total", "status_text"}
+        sets, vals = [], []
+        for k, v in fields_kw.items():
+            if k in allowed:
+                sets.append(f"{k} = ?")
+                vals.append(v)
+        if not sets:
+            return
+        sets.append("updated_at = ?")
+        vals.append(utc_now())
+        vals.append(cid)
+        with self.lock, self.db:
+            self.db.execute(f"UPDATE whatsapp_campaigns SET {', '.join(sets)} WHERE id = ?", vals)
+
+    def cancel_campaign(self, owner_user, cid):
+        owner = (owner_user or "").strip().lower()
+        with self.lock, self.db:
+            cur = self.db.execute(
+                "UPDATE whatsapp_campaigns SET status = 'cancelled', status_text = 'Cancelada pelo usuário', updated_at = ? "
+                "WHERE id = ? AND owner_user = ? COLLATE NOCASE AND status = 'working'",
+                (utc_now(), cid, owner),
+            )
+        return cur.rowcount > 0
 
 
 def public(job):

@@ -8,7 +8,7 @@ RUN apt-get update \
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-COPY ai_agent.py auth.py database.py evolution.py users.py ./
+COPY ai_agent.py auth.py campaign_worker.py database.py evolution.py users.py ./
 COPY engine/ engine/
 COPY scripts/ scripts/
 RUN mkdir -p .engine/data && chown -R gmskit:gmskit /app

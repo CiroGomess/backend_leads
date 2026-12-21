@@ -25,7 +25,7 @@ _BACKEND_DIR = os.path.dirname(_ENGINE_DIR)
 for _p in (_ENGINE_DIR, _BACKEND_DIR):
     if _p not in sys.path:
         sys.path.insert(0, _p)
-import ai_agent, auth, browser, database, evolution, jobs, ui, users  # noqa: E402
+import ai_agent, auth, browser, campaign_worker, database, evolution, jobs, ui, users  # noqa: E402
 
 for _stream in (sys.stdout, sys.stderr):  # ✓ and accented names on a Windows cp1252 console
     try:
@@ -93,7 +93,8 @@ SESSION_TTL = 180 * 86400  # 6 meses (180 dias)
 _login_attempts, _login_lock = {}, threading.Lock()
 _webhook_registered, _webhook_lock = set(), threading.Lock()
 USER_PATH = re.compile(r"^/api/v1/users/([0-9a-f-]{36})(/toggle)?$")
-MAX_BODY = 1 << 20
+CAMP_CANCEL_PATH = re.compile(r"^/api/v1/whatsapp/campaigns/([0-9a-f-]{36})/cancel$")
+MAX_BODY = 12 << 20  # 12 MB (suporta envio de PDFs/imagens em base64 no chat WhatsApp)
 LOCAL = r"(localhost|127\.0\.0\.1|\[::1\])"
 HOST_OK = re.compile(rf"^{LOCAL}(:\d{{1,5}})?$", re.I)
 ORIGIN_OK = re.compile(rf"^https?://{LOCAL}(:\d{{1,5}})?$", re.I)
@@ -1494,6 +1495,48 @@ class Handler(BaseHTTPRequestHandler):
                         "push_name": "",
                     }]
             return self.reply(200, {"phone_digits": digits, "messages": msgs})
+        if path == "/api/v1/whatsapp/unread":
+            sess = self.current_session()
+            owner = sess["username"] if sess else "local"
+            summaries = self.server.store.list_whatsapp_message_summaries(owner)
+            replied = [s for s in summaries.values() if not s.get("last_from_me") and s.get("last_message")]
+            return self.reply(200, {"count": len(replied), "phones": [s["phone_digits"] for s in replied]})
+        if path == "/api/v1/whatsapp/campaigns":
+            sess = self.current_session()
+            owner = sess["username"] if sess else "local"
+            return self.reply(200, {"campaigns": self.server.store.list_campaigns(owner)})
+        if path == "/api/v1/crm/deals":
+            sess = self.current_session()
+            owner = sess["username"] if sess else "local"
+            deals = self.server.store.list_crm_deals(owner)
+            # Garante que leads já disparados apareçam no funil automaticamente
+            sent_map = self.server.store.list_whatsapp_sent(owner)
+            existing_keys = {evolution.canonical_phone_key(d["phone_digits"]) for d in deals}
+            for digits, rec in sent_map.items():
+                if evolution.canonical_phone_key(digits) not in existing_keys:
+                    created = self.server.store.upsert_crm_deal(
+                        owner, digits, company_name=rec.get("lead_title") or "", stage="abordado"
+                    )
+                    if created:
+                        deals.append(created)
+                        existing_keys.add(evolution.canonical_phone_key(digits))
+            now_ts = time.time()
+            for d in deals:
+                d["phone_display"] = evolution.format_phone_br(d["phone_digits"])
+                hours_since = 0.0
+                try:
+                    if d.get("last_contact_at"):
+                        dt = jobs.datetime.fromisoformat(d["last_contact_at"].replace("Z", "+00:00"))
+                        hours_since = max(0.0, (now_ts - dt.timestamp()) / 3600.0)
+                except Exception:
+                    hours_since = 0.0
+                d["hours_since_contact"] = round(hours_since, 1)
+                d["needs_followup"] = d["stage"] == "abordado" and hours_since >= 24.0
+            return self.reply(200, {"deals": deals})
+        if path == "/api/v1/quick-replies":
+            sess = self.current_session()
+            owner = sess["username"] if sess else "local"
+            return self.reply(200, {"items": self.server.store.list_quick_replies(owner)})
         if path == "/api/v1/ai/status":
             cur_env = read_env()
             key = cur_env.get("OPENROUTER_API_KEY", "").strip() or getattr(self.server, "openrouter_key", "")
@@ -1688,6 +1731,9 @@ class Handler(BaseHTTPRequestHandler):
                     push_name = str(item.get("pushName") or "").strip()
                     ts = int(item.get("messageTimestamp") or time.time())
                     self.server.store.save_whatsapp_message(owner, inst, digits, msg_id, from_me, push_name, text, ts)
+                    if not from_me:
+                        # Cliente respondeu -> sobe automaticamente para "respondeu" no Funil CRM!
+                        self.server.store.auto_advance_crm_stage(owner, digits, "respondeu", company_name=push_name)
                     saved += 1
                 if saved:
                     log(f"Webhook WhatsApp ({inst}): {saved} mensagem(ns) sincronizada(s)")
@@ -1744,8 +1790,127 @@ class Handler(BaseHTTPRequestHandler):
                     str(res.get("msg_id") or f"sent-{phone_digits}-{int(time.time() * 1000)}"),
                     True, "", text, int(time.time()),
                 )
+                self.server.store.auto_advance_crm_stage(
+                    owner, phone_digits, "abordado",
+                    company_name=str(body.get("lead_title") or ""),
+                    category=str(body.get("lead_category") or ""),
+                )
                 res["dispatch"] = rec
             return self.reply(200 if res.get("ok") else 400, res)
+        if path == "/api/v1/whatsapp/check-numbers":
+            body = self.body()
+            if body is _REPLIED:
+                return
+            if not isinstance(body, dict) or not isinstance(body.get("phones"), list):
+                return self.fail(422, "Informe a lista de telefones (phones).")
+            url, key, inst = self.evo_config(body)
+            res = evolution.check_whatsapp_numbers(url, key, inst, body["phones"])
+            return self.reply(200 if res.get("ok") else 400, res)
+        if path == "/api/v1/whatsapp/send-media":
+            body = self.body()
+            if body is _REPLIED:
+                return
+            if not isinstance(body, dict):
+                return self.fail(400, "Corpo JSON inválido.")
+            sess = self.current_session()
+            owner = sess["username"] if sess else "local"
+            url, key, inst = self.evo_config(body)
+            raw_phone = str(body.get("phone") or "")
+            phone_digits = evolution.normalize_whatsapp_number(raw_phone)
+            mtype = str(body.get("mediatype") or "image")
+            fname = str(body.get("filename") or "arquivo")
+            caption = str(body.get("caption") or "").strip()
+            res = evolution.send_media(
+                url, key, inst, raw_phone,
+                media_base64=str(body.get("media_base64") or ""),
+                mediatype=mtype,
+                mimetype=str(body.get("mimetype") or "application/octet-stream"),
+                filename=fname,
+                caption=caption,
+            )
+            if res.get("ok") and phone_digits:
+                tag = "[Imagem]" if mtype == "image" else f"[Arquivo: {fname}]"
+                saved_txt = f"{tag} {caption}".strip() if caption else tag
+                self.server.store.save_whatsapp_message(
+                    owner, inst, phone_digits,
+                    str(res.get("msg_id") or f"media-{phone_digits}-{int(time.time() * 1000)}"),
+                    True, "", saved_txt, int(time.time()),
+                )
+            return self.reply(200 if res.get("ok") else 400, res)
+        if path == "/api/v1/whatsapp/campaigns":
+            body = self.body()
+            if body is _REPLIED:
+                return
+            if not isinstance(body, dict) or not isinstance(body.get("targets"), list) or not body["targets"]:
+                return self.fail(422, "Informe a lista de empresas (targets) para a campanha.")
+            sess = self.current_session()
+            owner = sess["username"] if sess else "local"
+            url, key, inst = self.evo_config(body)
+            st = evolution.get_status(url, key, inst) if (url and key and inst) else {"conectado": False}
+            if not st.get("conectado"):
+                return self.fail(400, "Conecte seu WhatsApp via QR Code antes de iniciar a campanha em segundo plano.")
+            cur_env = read_env()
+            or_key = cur_env.get("OPENROUTER_API_KEY", "").strip() or getattr(self.server, "openrouter_key", "")
+            or_model = cur_env.get("OPENROUTER_MODEL", "").strip() or getattr(self.server, "openrouter_model", ai_agent.DEFAULT_MODEL)
+            camp = self.server.store.create_campaign(
+                owner,
+                str(body.get("name") or "Campanha WhatsApp"),
+                body.get("config") if isinstance(body.get("config"), dict) else {},
+                body["targets"][:1000],
+            )
+            self.server.campaign_runner.start_campaign(
+                camp["id"], url, key, inst,
+                openrouter_key=or_key, openrouter_model=or_model,
+                referer=getattr(self.server, "frontend_url", "") or "http://localhost:3000",
+            )
+            return self.reply(201, {"ok": True, "campaign": camp})
+        cm = CAMP_CANCEL_PATH.match(path)
+        if cm:
+            sess = self.current_session()
+            owner = sess["username"] if sess else "local"
+            cid = cm.group(1)
+            self.server.campaign_runner.cancel(cid)
+            self.server.store.cancel_campaign(owner, cid)
+            return self.reply(200, {"ok": True})
+        if path == "/api/v1/crm/deals":
+            body = self.body()
+            if body is _REPLIED:
+                return
+            if not isinstance(body, dict):
+                return self.fail(400, "Corpo JSON inválido.")
+            sess = self.current_session()
+            owner = sess["username"] if sess else "local"
+            digits = evolution.normalize_whatsapp_number(str(body.get("phone_digits") or body.get("phone") or ""))
+            if not digits:
+                return self.fail(422, "Telefone inválido.")
+            deal = self.server.store.upsert_crm_deal(
+                owner, digits,
+                company_name=str(body.get("company_name") or ""),
+                category=str(body.get("category") or ""),
+                stage=str(body.get("stage") or "abordado"),
+                deal_value=body.get("deal_value"),
+                notes=body.get("notes"),
+                touch_contact=bool(body.get("touch_contact")),
+            )
+            return self.reply(200, {"ok": True, "deal": deal})
+        if path == "/api/v1/quick-replies":
+            body = self.body()
+            if body is _REPLIED:
+                return
+            if not isinstance(body, dict):
+                return self.fail(400, "Corpo JSON inválido.")
+            sess = self.current_session()
+            owner = sess["username"] if sess else "local"
+            try:
+                item = self.server.store.upsert_quick_reply(
+                    owner,
+                    str(body.get("shortcut") or ""),
+                    str(body.get("title") or ""),
+                    str(body.get("content") or ""),
+                )
+            except ValueError as e:
+                return self.fail(422, str(e))
+            return self.reply(201, {"ok": True, "item": item})
         if path == "/api/v1/whatsapp/reply":
             body = self.body()
             if body is _REPLIED:
@@ -1867,6 +2032,23 @@ class Handler(BaseHTTPRequestHandler):
                 return self.fail(400, "Informe o telefone para liberar reenvio.")
             self.server.store.unmark_whatsapp_sent(owner, phone_digits)
             return self.reply(200, {"ok": True, "phone_digits": phone_digits})
+        if path == "/api/v1/crm/deals":
+            sess = self.current_session()
+            owner = sess["username"] if sess else "local"
+            raw_phone = (urllib.parse.parse_qs(query).get("phone") or [""])[0]
+            phone_digits = evolution.normalize_whatsapp_number(raw_phone)
+            if not phone_digits:
+                return self.fail(400, "Informe o telefone do deal.")
+            self.server.store.delete_crm_deal(owner, phone_digits)
+            return self.reply(200, {"ok": True})
+        if path == "/api/v1/quick-replies":
+            sess = self.current_session()
+            owner = sess["username"] if sess else "local"
+            qid = (urllib.parse.parse_qs(query).get("id") or [""])[0]
+            if not qid:
+                return self.fail(400, "Informe o id do atalho.")
+            self.server.store.delete_quick_reply(owner, qid)
+            return self.reply(200, {"ok": True})
         um = USER_PATH.match(path)
         if um and not um.group(2):
             if not self.require_admin():
@@ -1977,6 +2159,7 @@ def make_servers(port, store, worker, api_key="", host="127.0.0.1", web_mode=Fal
         s.is_production = bool(is_production)
         s.frontend_url = frontend_url
         s.backend_url = backend_url
+        s.campaign_runner = campaign_worker.CampaignRunner(store, log)
     return servers
 
 
