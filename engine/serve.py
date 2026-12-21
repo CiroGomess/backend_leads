@@ -1227,13 +1227,13 @@ class Handler(BaseHTTPRequestHandler):
         if admin_on:
             if self.is_authenticated() or self.has_valid_api_key():
                 return True
-            if self.command in ("GET", "HEAD") and path in ("/", "/api/docs"):
+            if self.command in ("GET", "HEAD") and path == "/":
                 self.reply(302, b"", "text/plain; charset=utf-8", [("Location", "/login")])
                 return False
             self.fail(401, "autenticação necessária")
             return False
         key = self.server.api_key
-        if key and path not in ("/", "/api/docs", "/api/openapi.json", "/healthz") and not self.has_valid_api_key():
+        if key and path not in ("/", "/healthz") and not self.has_valid_api_key():
             self.fail(401, "missing or wrong X-API-Key")
             return False
         return True
@@ -1656,17 +1656,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, jobs.public(job))
         if path == "/download":  # the old web UI's download link
             return self.download(urllib.parse.parse_qs(query).get("id", [""])[0], query)
-        if path == "/api/docs":
-            nonce = secrets.token_urlsafe(16)
-            csp = f"default-src 'none'; style-src 'nonce-{nonce}'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
-            return self.reply(200, docs_page(nonce).encode(), "text/html; charset=utf-8",
-                              [("Content-Security-Policy", csp)])
         if path == "/api/v1/cities":
             return self.reply(200, find_cities(urllib.parse.parse_qs(query).get("q", [""])[0][:100]))
         if path == "/api/v1/geocode":
             return self.reply(200, geocode_address(urllib.parse.parse_qs(query).get("q", [""])[0][:160]))
-        if path == "/api/openapi.json":
-            return self.reply(200, OPENAPI)
         if path == "/":
             nonce = secrets.token_urlsafe(16)
             csp = (f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; "

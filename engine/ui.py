@@ -697,7 +697,7 @@ footer a:hover {{ color: var(--accent); }}
     </nav>
 
     <div class="top-actions">
-      <a class="ghost-link" href="/api/docs">Docs API</a>
+      <span class="ghost-link">Maps Leads API</span>
       <button type="button" class="icon-btn" id="theme-btn" aria-label="Alternar tema claro/escuro" title="Alternar tema">
         <svg id="theme-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
       </button>
@@ -871,7 +871,7 @@ footer a:hover {{ color: var(--accent); }}
 
 <footer>
   <span>Maps Leads · Engine v{version} (Python + Headless Chrome)</span>
-  <span><a href="/api/docs">Documentação da API</a> · <a href="/healthz">Status</a> · <a href="{repo}" target="_blank" rel="noopener">Base Open-Source</a></span>
+  <span><a href="/healthz">Status</a></span>
 </footer>
 
 <script nonce="{nonce}">
