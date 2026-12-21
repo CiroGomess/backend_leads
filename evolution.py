@@ -10,6 +10,7 @@ Baseado no fluxo validado do projeto Monetizar:
 from __future__ import annotations
 
 import json
+import random
 import re
 import secrets
 import string
@@ -404,9 +405,12 @@ def send_text(base_url: str, apikey: str, instance: str, phone: str, text: str) 
         }
     target_number = resolved["number"] or number
     try:
+        # Simula presença humana "digitando..." (2,5s a 5,5s) antes de entregar a mensagem
+        typing_ms = random.randint(2500, 5500)
         code, data = _req("POST", f"{url}/message/sendText/{urllib.parse.quote(inst)}", key, {
             "number": target_number,
             "text": text.strip(),
+            "delay": typing_ms,
         })
         if code in (200, 201):
             msg_id = ""

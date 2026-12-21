@@ -63,11 +63,11 @@ class CampaignRunner:
             cfg = camp.get("config") or {}
             targets = self.store.get_campaign_targets(cid)
             total = len(targets)
-            min_d = max(1, int(cfg.get("min_delay_sec") or 2))
-            max_d = max(min_d, int(cfg.get("max_delay_sec") or 5))
+            min_d = max(15, int(cfg.get("min_delay_sec") or 45))
+            max_d = max(min_d + 10, int(cfg.get("max_delay_sec") or 90))
             use_batches = bool(cfg.get("use_batches", True))
-            batch_size = max(1, int(cfg.get("batch_size") or 10))
-            pause_min = max(0, int(cfg.get("batch_pause_min") or 5))
+            batch_size = min(15, max(1, int(cfg.get("batch_size") or 5)))
+            pause_min = max(5, int(cfg.get("batch_pause_min") or 15))
             use_ai = bool(cfg.get("use_ai"))
             offer = str(cfg.get("offer") or "")
             tone = str(cfg.get("tone") or "consultivo")
@@ -165,7 +165,9 @@ class CampaignRunner:
                 if has_more and not stop_ev.is_set():
                     finished_batch = use_batches and pause_min > 0 and ((idx + 1) % batch_size == 0)
                     if finished_batch:
-                        wait_s = pause_min * 60
+                        base_s = pause_min * 60
+                        jitter = random.randint(-min(90, base_s // 5), min(120, base_s // 5))
+                        wait_s = max(120, base_s + jitter)
                         for rem in range(wait_s, 0, -5):
                             if stop_ev.is_set():
                                 break
