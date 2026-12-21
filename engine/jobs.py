@@ -1103,12 +1103,17 @@ class Store:
             ).fetchall()
         out = {}
         for r in rows:
-            out[r[0]] = {
-                "phone_digits": r[0],
-                "last_from_me": bool(r[1]),
+            phone = r[0]
+            is_me = bool(r[1])
+            prev_name = out[phone]["push_name"] if phone in out else ""
+            # Nunca usa push_name de mensagens enviadas por você (from_me=True traz o SEU próprio nome do WhatsApp)
+            inc_name = (r[4] or "").strip() if not is_me else ""
+            out[phone] = {
+                "phone_digits": phone,
+                "last_from_me": is_me,
                 "last_message": r[2],
                 "timestamp": int(r[3] or 0),
-                "push_name": r[4] or "",
+                "push_name": inc_name or prev_name,
             }
         return out
 

@@ -1387,12 +1387,26 @@ class Handler(BaseHTTPRequestHandler):
             db_summaries = self.server.store.list_whatsapp_message_summaries(owner)
             evo_chats = evolution.find_chats(url, key, inst) if st.get("conectado") else []
             contacts_map = evolution.find_contacts(url, key, inst) if st.get("conectado") else {}
+            owner_profile = (st.get("perfil") or "").strip().lower()
+            owner_ckey = evolution.canonical_phone_key(st.get("numero") or "")
             merged = {}
+
+            def _clean_name(raw_name, digits):
+                nm = (raw_name or "").strip()
+                if not nm:
+                    return ""
+                # Nunca deixa o nome do próprio dono da conta WhatsApp vazar para outro contato
+                if owner_profile and nm.lower() == owner_profile and evolution.canonical_phone_key(digits) != owner_ckey:
+                    return ""
+                return nm
 
             def _get_or_init(digits, default_name="", is_lead=False, job_id="", avatar=""):
                 ckey = evolution.canonical_phone_key(digits)
                 cinfo = contacts_map.get(ckey) or {}
-                eff_name = (default_name or "").strip() or cinfo.get("name") or ""
+                contact_name = _clean_name(cinfo.get("name") or "", digits)
+                clean_def = _clean_name(default_name, digits)
+                # Prioridade: nome oficial do lead (Google Maps) > nome na agenda WhatsApp > pushName recebido > telefone
+                eff_name = (clean_def if is_lead else "") or contact_name or clean_def
                 eff_avatar = (avatar or "").strip() or cinfo.get("avatar") or ""
                 if ckey not in merged:
                     merged[ckey] = {
@@ -1412,7 +1426,11 @@ class Handler(BaseHTTPRequestHandler):
                         merged[ckey]["is_lead"] = True
                         if job_id:
                             merged[ckey]["job_id"] = job_id
-                    if eff_name and (not merged[ckey]["name"] or merged[ckey]["name"] == merged[ckey]["phone_display"]):
+                    if eff_name and (
+                        not merged[ckey]["name"]
+                        or merged[ckey]["name"] == merged[ckey]["phone_display"]
+                        or (owner_profile and merged[ckey]["name"].lower() == owner_profile and ckey != owner_ckey)
+                    ):
                         merged[ckey]["name"] = eff_name
                     if eff_avatar and not merged[ckey]["avatar"]:
                         merged[ckey]["avatar"] = eff_avatar
@@ -1827,7 +1845,8 @@ class Handler(BaseHTTPRequestHandler):
                         continue
                     msg_id = str(k.get("id") or f"wh-{target_digits}-{int(time.time() * 1000)}")
                     from_me = bool(k.get("fromMe"))
-                    push_name = str(item.get("pushName") or "").strip()
+                    # Mensagens enviadas por você trazem o SEU pushName; nunca gravar como nome do contato
+                    push_name = "" if from_me else str(item.get("pushName") or "").strip()
                     ts = int(item.get("messageTimestamp") or time.time())
                     self.server.store.save_whatsapp_message(owner, inst, target_digits, msg_id, from_me, push_name, text, ts)
                     if not from_me:
