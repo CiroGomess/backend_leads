@@ -234,3 +234,135 @@ def analyze_lead(api_key, model, lead, offer="", tone="consultivo", timeout=45, 
             "model": chosen_model,
         }
     return {"ok": False, "error": last_error or "Não foi possível obter resposta da OpenRouter.", "model": chosen_model}
+
+
+def suggest_chat_reply(api_key, model, contact_name, messages, offer="", goal="", tone="consultivo", timeout=45, referer="http://localhost:3000"):
+    """Analisa uma conversa de WhatsApp e sugere uma resposta de alta conversão para o usuário revisar e enviar."""
+    key = (api_key or "").strip()
+    if not key:
+        return {
+            "ok": False,
+            "error": "OPENROUTER_API_KEY não configurada no backend/.env.",
+        }
+
+    chosen_model = (model or DEFAULT_MODEL).strip() or DEFAULT_MODEL
+    tone_desc = TONE_GUIDES.get((tone or "consultivo").strip().lower(), TONE_GUIDES["consultivo"])
+    offer_text = (offer or "").strip() or (
+        "Criação de sites profissionais, posicionamento no Google e automação de atendimento no WhatsApp"
+    )
+    goal_text = (goal or "").strip() or "Avançar a conversa para converter o cliente (agendar conversa rápida ou enviar proposta/exemplo)"
+
+    transcript_lines = []
+    for m in (messages or [])[-20:]:
+        if not isinstance(m, dict):
+            continue
+        txt = str(m.get("text") or "").strip()
+        if not txt:
+            continue
+        who = "VENDEDOR (Você)" if m.get("from_me") else f"CLIENTE ({contact_name or 'Lead'})"
+        transcript_lines.append(f"{who}: {txt}")
+    transcript = "\n".join(transcript_lines) or "(Ainda sem mensagens anteriores)"
+
+    system_prompt = (
+        "Você é um closer/SDR brasileiro sênior especialista em vendas B2B pelo WhatsApp.\n"
+        "Leia o histórico real da conversa abaixo entre o VENDEDOR e o CLIENTE, entenda exatamente o momento "
+        "(se o cliente respondeu com mensagem automática, demonstrou interesse, fez uma pergunta, levantou objeção ou ainda não respondeu) "
+        "e sugira UMA resposta pronta para o vendedor enviar no WhatsApp que conduza o cliente naturalmente para a conversão.\n\n"
+        "REGRAS OBRIGATÓRIAS:\n"
+        "- Escreva 100% em Português do Brasil (PT-BR) natural, humano e direto. NUNCA misture palavras em inglês ou outros idiomas.\n"
+        "- Se o cliente enviou uma mensagem automática de recepção/horário, reconheça educadamente pelo nome (se houver) e direcione com naturalidade para o responsável ou para a proposta.\n"
+        "- Seja curto e conversacional (2 a 4 frases, 35 a 80 palavras), fácil de ler no WhatsApp, sem parecer texto robótico.\n"
+        "- Termine com uma pergunta leve de avanço (CTA de baixa fricção).\n"
+        "- Responda APENAS com um JSON válido no formato exato:\n"
+        '{"temperatura": "Quente | Morno | Frio | Automática", "leitura": "análise objetiva em 1-2 frases do momento da conversa", "resposta": "texto pronto para colar no campo do WhatsApp"}'
+    )
+
+    user_prompt = (
+        f"EMPRESA / CONTATO: {contact_name or 'Cliente'}\n"
+        f"SERVIÇO OFERECIDO PELO VENDEDOR: {offer_text}\n"
+        f"OBJETIVO AGORA: {goal_text}\n"
+        f"TOM DE VOZ: {tone_desc}\n\n"
+        f"HISTÓRICO DA CONVERSA:\n{transcript}\n\n"
+        "Retorne o JSON com temperatura, leitura e resposta sugerida."
+    )
+
+    models_to_try = [chosen_model]
+    if chosen_model.endswith(":free") or chosen_model == "openrouter/free":
+        for fb in FREE_FALLBACK_MODELS:
+            if fb not in models_to_try:
+                models_to_try.append(fb)
+
+    last_error = ""
+    last_code = 0
+
+    for current_model in models_to_try:
+        payload = {
+            "model": current_model,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            "temperature": 0.45,
+        }
+        req = urllib.request.Request(
+            OPENROUTER_URL,
+            data=json.dumps(payload).encode("utf-8"),
+            method="POST",
+            headers={
+                "Authorization": f"Bearer {key}",
+                "Content-Type": "application/json",
+                "HTTP-Referer": referer or "http://localhost:3000",
+                "X-Title": "Maps Leads B2B",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8", "replace"))
+        except urllib.error.HTTPError as e:
+            last_code = e.code
+            try:
+                err_body = e.read().decode("utf-8", "replace")
+                err_json = json.loads(err_body)
+                msg = err_json.get("error", {}).get("message") or err_json.get("message") or err_body[:200]
+            except Exception:
+                msg = f"HTTP {e.code}"
+            last_error = f"Erro OpenRouter (HTTP {e.code}): {msg}"
+            if e.code in (429, 404, 500, 502, 503, 504):
+                continue
+            return {"ok": False, "error": last_error, "model": current_model}
+        except Exception as e:
+            return {"ok": False, "error": f"Falha ao chamar OpenRouter: {type(e).__name__}: {e}", "model": current_model}
+
+        choices = data.get("choices") or []
+        message_obj = (choices[0] or {}).get("message") if choices else {}
+        content = str((message_obj or {}).get("content") or (message_obj or {}).get("reasoning") or "").strip()
+        if not content:
+            last_error = "A OpenRouter retornou resposta vazia."
+            continue
+
+        parsed = _extract_json_block(content)
+        model_used = data.get("model") or current_model
+        if parsed and str(parsed.get("resposta") or parsed.get("mensagem") or "").strip():
+            return {
+                "ok": True,
+                "model": model_used,
+                "temperatura": str(parsed.get("temperatura") or "Morno").strip(),
+                "leitura": str(parsed.get("leitura") or "Análise concluída com base no histórico da conversa.").strip(),
+                "resposta": str(parsed.get("resposta") or parsed.get("mensagem") or "").strip(),
+            }
+        cleaned = re.sub(r"```[a-zA-Z]*|```", "", content).strip()
+        return {
+            "ok": True,
+            "model": model_used,
+            "temperatura": "Morno",
+            "leitura": "Sugestão gerada pela IA com base nas últimas mensagens.",
+            "resposta": cleaned,
+        }
+
+    if last_code == 429:
+        return {
+            "ok": False,
+            "error": "Modelos gratuitos da OpenRouter temporariamente congestionados (HTTP 429). Tente novamente em alguns segundos.",
+            "model": chosen_model,
+        }
+    return {"ok": False, "error": last_error or "Não foi possível gerar sugestão.", "model": chosen_model}

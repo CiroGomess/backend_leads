@@ -484,6 +484,7 @@ def find_chats(base_url: str, apikey: str, instance: str) -> list[dict[str, Any]
                 "phone_digits": digits,
                 "remote_jid": jid if "@" in jid else f"{digits}@s.whatsapp.net",
                 "name": str(item.get("name") or item.get("pushName") or "").strip(),
+                "avatar": str(item.get("profilePicUrl") or item.get("profilePictureUrl") or "").strip(),
                 "last_message": last_text,
                 "last_from_me": bool(last_key.get("fromMe")),
                 "timestamp": ts,
@@ -547,3 +548,35 @@ def find_messages(base_url: str, apikey: str, instance: str, phone: str, limit: 
         return out
     except Exception:
         return []
+
+
+_PIC_CACHE: dict[str, str] = {}
+
+
+def fetch_profile_pic(base_url: str, apikey: str, instance: str, phone: str) -> str:
+    """Busca a URL da foto de perfil do contato no WhatsApp (com cache em memória)."""
+    url = clean_url(base_url)
+    key = (apikey or "").strip()
+    inst = (instance or "").strip()
+    digits = normalize_whatsapp_number(phone)
+    if not (url and key and inst and digits):
+        return ""
+    ck = f"{inst}:{digits}"
+    if ck in _PIC_CACHE:
+        return _PIC_CACHE[ck]
+    pic = ""
+    try:
+        code, data = _req(
+            "POST",
+            f"{url}/chat/fetchProfilePictureUrl/{urllib.parse.quote(inst)}",
+            key,
+            {"number": digits},
+        )
+        if code in (200, 201) and isinstance(data, dict):
+            pic = str(data.get("profilePictureUrl") or data.get("wpiUrl") or data.get("url") or "").strip()
+    except Exception:
+        pic = ""
+    if len(_PIC_CACHE) > 500:
+        _PIC_CACHE.clear()
+    _PIC_CACHE[ck] = pic
+    return pic

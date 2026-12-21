@@ -1387,13 +1387,14 @@ class Handler(BaseHTTPRequestHandler):
             evo_chats = evolution.find_chats(url, key, inst) if st.get("conectado") else []
             merged = {}
 
-            def _get_or_init(digits, default_name="", is_lead=False, job_id=""):
+            def _get_or_init(digits, default_name="", is_lead=False, job_id="", avatar=""):
                 ckey = evolution.canonical_phone_key(digits)
                 if ckey not in merged:
                     merged[ckey] = {
                         "phone_digits": digits,
                         "phone_display": evolution.format_phone_br(digits),
                         "name": default_name or evolution.format_phone_br(digits),
+                        "avatar": avatar or "",
                         "is_lead": is_lead,
                         "job_id": job_id,
                         "last_message": "",
@@ -1408,6 +1409,8 @@ class Handler(BaseHTTPRequestHandler):
                             merged[ckey]["job_id"] = job_id
                     if default_name and (not merged[ckey]["name"] or merged[ckey]["name"] == merged[ckey]["phone_display"]):
                         merged[ckey]["name"] = default_name
+                    if avatar and not merged[ckey]["avatar"]:
+                        merged[ckey]["avatar"] = avatar
                 return merged[ckey]
 
             for digits, rec in sent_map.items():
@@ -1432,7 +1435,7 @@ class Handler(BaseHTTPRequestHandler):
 
             for c in evo_chats:
                 d = c["phone_digits"]
-                item = _get_or_init(d, c.get("name") or "")
+                item = _get_or_init(d, c.get("name") or "", avatar=c.get("avatar") or "")
                 if c.get("timestamp", 0) >= item["timestamp"] and c.get("last_message"):
                     item["last_message"] = c["last_message"]
                     item["last_from_me"] = bool(c.get("last_from_me"))
@@ -1442,6 +1445,10 @@ class Handler(BaseHTTPRequestHandler):
                 item["unread_count"] = max(item["unread_count"], int(c.get("unread_count") or 0))
 
             chat_list = sorted(merged.values(), key=lambda x: x["timestamp"], reverse=True)
+            if st.get("conectado"):
+                for item in chat_list[:15]:
+                    if not item.get("avatar"):
+                        item["avatar"] = evolution.fetch_profile_pic(url, key, inst, item["phone_digits"])
             return self.reply(200, {
                 "connected": bool(st.get("conectado")),
                 "instance": inst,
@@ -1779,6 +1786,31 @@ class Handler(BaseHTTPRequestHandler):
             if not res.get("ok"):
                 err_txt = res.get("error") or "Falha ao analisar empresa com OpenRouter."
                 log(f"OpenRouter erro: {err_txt}")
+                res["message"] = err_txt
+            return self.reply(200 if res.get("ok") else 400, res)
+        if path == "/api/v1/ai/suggest-reply":
+            body = self.body()
+            if body is _REPLIED:
+                return
+            if not isinstance(body, dict):
+                return self.fail(400, "Corpo JSON inválido.")
+            cur_env = read_env()
+            api_key = cur_env.get("OPENROUTER_API_KEY", "").strip() or getattr(self.server, "openrouter_key", "")
+            default_model = cur_env.get("OPENROUTER_MODEL", "").strip() or getattr(self.server, "openrouter_model", ai_agent.DEFAULT_MODEL)
+            model = str(body.get("model") or default_model).strip()
+            contact_name = str(body.get("contact_name") or "Cliente").strip()
+            messages = body.get("messages") if isinstance(body.get("messages"), list) else []
+            offer = str(body.get("offer") or "").strip()
+            goal = str(body.get("goal") or "").strip()
+            tone = str(body.get("tone") or "consultivo").strip()
+            referer = getattr(self.server, "frontend_url", "") or "http://localhost:3000"
+            res = ai_agent.suggest_chat_reply(
+                api_key, model, contact_name, messages,
+                offer=offer, goal=goal, tone=tone, referer=referer,
+            )
+            if not res.get("ok"):
+                err_txt = res.get("error") or "Falha ao sugerir resposta com OpenRouter."
+                log(f"OpenRouter suggest-reply erro: {err_txt}")
                 res["message"] = err_txt
             return self.reply(200 if res.get("ok") else 400, res)
         if path != "/api/v1/jobs":
