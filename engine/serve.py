@@ -1415,6 +1415,8 @@ class Handler(BaseHTTPRequestHandler):
                 return merged[ckey]
 
             for digits, rec in sent_map.items():
+                if not evolution.is_individual_phone(digits):
+                    continue
                 ts = 0
                 try:
                     if rec.get("sent_at"):
@@ -1427,7 +1429,10 @@ class Handler(BaseHTTPRequestHandler):
                     item["last_from_me"] = True
                     item["timestamp"] = ts
 
+            # Inclui todos os contatos individuais (leads disparados + clientes que chamaram direto), sem grupos/canais
             for digits, sm in db_summaries.items():
+                if not evolution.is_individual_phone(digits):
+                    continue
                 item = _get_or_init(digits, sm.get("push_name") or "")
                 if sm.get("timestamp", 0) >= item["timestamp"] and sm.get("last_message"):
                     item["last_message"] = sm["last_message"]
@@ -1436,6 +1441,8 @@ class Handler(BaseHTTPRequestHandler):
 
             for c in evo_chats:
                 d = c["phone_digits"]
+                if not evolution.is_individual_phone(d):
+                    continue
                 item = _get_or_init(d, c.get("name") or "", avatar=c.get("avatar") or "")
                 if c.get("timestamp", 0) >= item["timestamp"] and c.get("last_message"):
                     item["last_message"] = c["last_message"]
@@ -1499,7 +1506,12 @@ class Handler(BaseHTTPRequestHandler):
             sess = self.current_session()
             owner = sess["username"] if sess else "local"
             summaries = self.server.store.list_whatsapp_message_summaries(owner)
-            replied = [s for s in summaries.values() if not s.get("last_from_me") and s.get("last_message")]
+            replied = [
+                s for s in summaries.values()
+                if evolution.is_individual_phone(s["phone_digits"])
+                and not s.get("last_from_me")
+                and s.get("last_message")
+            ]
             return self.reply(200, {"count": len(replied), "phones": [s["phone_digits"] for s in replied]})
         if path == "/api/v1/whatsapp/campaigns":
             sess = self.current_session()
@@ -1508,11 +1520,17 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/v1/crm/deals":
             sess = self.current_session()
             owner = sess["username"] if sess else "local"
-            deals = self.server.store.list_crm_deals(owner)
-            # Garante que leads já disparados apareçam no funil automaticamente
             sent_map = self.server.store.list_whatsapp_sent(owner)
+            # Exibe leads disparados + contatos individuais que chamaram direto (nunca grupos/canais)
+            deals = [
+                d for d in self.server.store.list_crm_deals(owner)
+                if evolution.is_individual_phone(d["phone_digits"])
+            ]
+            # Garante que leads já disparados apareçam no funil automaticamente
             existing_keys = {evolution.canonical_phone_key(d["phone_digits"]) for d in deals}
             for digits, rec in sent_map.items():
+                if not evolution.is_individual_phone(digits):
+                    continue
                 if evolution.canonical_phone_key(digits) not in existing_keys:
                     created = self.server.store.upsert_crm_deal(
                         owner, digits, company_name=rec.get("lead_title") or "", stage="abordado"
@@ -1715,25 +1733,36 @@ class Handler(BaseHTTPRequestHandler):
             if event in ("messages.upsert", "messages_upsert", "send.message", "send_message"):
                 raw_data = body.get("data")
                 items = raw_data if isinstance(raw_data, list) else ([raw_data] if isinstance(raw_data, dict) else [])
+                sent_map = self.server.store.list_whatsapp_sent(owner)
+                sent_by_ckey = {evolution.canonical_phone_key(d): rec for d, rec in sent_map.items()}
                 saved = 0
                 for item in items:
                     if not isinstance(item, dict):
                         continue
                     k = item.get("key") if isinstance(item.get("key"), dict) else {}
                     digits = evolution.extract_phone_from_key(k, item)
-                    if not digits or len(digits) < 10:
+                    # Aceita apenas números individuais reais (bloqueia grupos, canais @newsletter e broadcasts)
+                    if not digits or not evolution.is_individual_phone(digits):
                         continue
+                    ckey = evolution.canonical_phone_key(digits)
+                    lead_rec = sent_by_ckey.get(ckey) or {}
+                    target_digits = lead_rec.get("phone_digits") or digits
                     text = evolution._extract_message_text(item.get("message"))
                     if not text:
                         continue
-                    msg_id = str(k.get("id") or f"wh-{digits}-{int(time.time() * 1000)}")
+                    msg_id = str(k.get("id") or f"wh-{target_digits}-{int(time.time() * 1000)}")
                     from_me = bool(k.get("fromMe"))
                     push_name = str(item.get("pushName") or "").strip()
                     ts = int(item.get("messageTimestamp") or time.time())
-                    self.server.store.save_whatsapp_message(owner, inst, digits, msg_id, from_me, push_name, text, ts)
+                    self.server.store.save_whatsapp_message(owner, inst, target_digits, msg_id, from_me, push_name, text, ts)
                     if not from_me:
-                        # Cliente respondeu -> sobe automaticamente para "respondeu" no Funil CRM!
-                        self.server.store.auto_advance_crm_stage(owner, digits, "respondeu", company_name=push_name)
+                        # Lead disparado ou cliente que chamou direto -> entra/sobe para "respondeu" no Funil CRM!
+                        self.server.store.auto_advance_crm_stage(
+                            owner,
+                            target_digits,
+                            "respondeu",
+                            company_name=lead_rec.get("lead_title") or push_name,
+                        )
                     saved += 1
                 if saved:
                     log(f"Webhook WhatsApp ({inst}): {saved} mensagem(ns) sincronizada(s)")

@@ -349,29 +349,80 @@ def disconnect(base_url: str, apikey: str, instance: str) -> dict[str, Any]:
         return {"sucesso": False, "mensagem": f"Erro ao desconectar: {_err_detail(e)}"}
 
 
+def resolve_whatsapp_number(base_url: str, apikey: str, instance: str, phone: str) -> dict[str, Any]:
+    """Consulta o servidor do WhatsApp (com e sem 9º dígito BR) para obter o JID exato cadastrado.
+
+    Evita que mensagens sejam enviadas para uma variante inexistente (ex.: com 9º dígito quando a conta
+    no WhatsApp foi registrada sem ele), garantindo 100% de sincronia entre o sistema e o celular.
+    """
+    url = clean_url(base_url)
+    key = (apikey or "").strip()
+    inst = (instance or "").strip()
+    number = normalize_whatsapp_number(phone)
+    variants = phone_variants_br(number)
+    if not (url and key and inst and variants):
+        return {"checked": False, "exists": None, "number": number}
+    try:
+        code, data = _req(
+            "POST",
+            f"{url}/chat/whatsappNumbers/{urllib.parse.quote(inst)}",
+            key,
+            {"numbers": variants},
+        )
+        if code in (200, 201) and isinstance(data, list) and data:
+            for item in data:
+                if isinstance(item, dict) and item.get("exists") is True:
+                    jid_raw = str(item.get("jid") or item.get("number") or "")
+                    resolved = normalize_whatsapp_number(jid_raw.split("@")[0].split(":")[0])
+                    return {"checked": True, "exists": True, "number": resolved or number}
+            # Se todos vieram com exists=False explicitamente
+            if all(isinstance(item, dict) and item.get("exists") is False for item in data):
+                return {"checked": True, "exists": False, "number": number}
+    except Exception:
+        pass
+    return {"checked": False, "exists": None, "number": number}
+
+
 def send_text(base_url: str, apikey: str, instance: str, phone: str, text: str) -> dict[str, Any]:
     url = clean_url(base_url)
     key = (apikey or "").strip()
     inst = (instance or "").strip()
     number = normalize_whatsapp_number(phone)
     if not url or not key:
-        return {"ok": False, "phone": phone, "message": "Evolution API não configurada."}
+        return {"ok": False, "phone": phone, "message": "Integração WhatsApp não configurada."}
     if len(number) < 10:
         return {"ok": False, "phone": phone, "message": "Número de telefone inválido."}
     if not (text or "").strip():
         return {"ok": False, "phone": phone, "message": "Mensagem vazia."}
+    # Resolve o JID exato registrado no WhatsApp (trata 9º dígito BR e confirma que o número existe)
+    resolved = resolve_whatsapp_number(url, key, inst, number)
+    if resolved["checked"] and resolved["exists"] is False:
+        return {
+            "ok": False,
+            "phone": number,
+            "message": "Este número não possui WhatsApp ativo (telefone fixo ou não cadastrado).",
+        }
+    target_number = resolved["number"] or number
     try:
         code, data = _req("POST", f"{url}/message/sendText/{urllib.parse.quote(inst)}", key, {
-            "number": number,
+            "number": target_number,
             "text": text.strip(),
         })
         if code in (200, 201):
             msg_id = ""
+            status_str = ""
             if isinstance(data, dict):
                 k = data.get("key")
                 if isinstance(k, dict) and k.get("id"):
-                    msg_id = str(k["id"])
-            return {"ok": True, "phone": number, "msg_id": msg_id, "message": "Enviada com sucesso."}
+                    msg_id = str(k["id"]).strip()
+                status_str = str(data.get("status") or "").strip().upper()
+            if not msg_id or status_str in ("ERROR", "FAILED"):
+                return {
+                    "ok": False,
+                    "phone": target_number,
+                    "message": "O WhatsApp não confirmou a entrega no celular (sem ID de confirmação). Verifique se a conexão está ativa.",
+                }
+            return {"ok": True, "phone": target_number, "msg_id": msg_id, "message": "Enviada com sucesso."}
         detail = ""
         raw_str = ""
         if isinstance(data, dict):
@@ -382,20 +433,20 @@ def send_text(base_url: str, apikey: str, instance: str, phone: str, text: str) 
                 if isinstance(first, dict) and first.get("exists") is False:
                     return {
                         "ok": False,
-                        "phone": number,
+                        "phone": target_number,
                         "message": "Este número não possui WhatsApp ativo (telefone fixo ou não cadastrado).",
                     }
             if '"exists": false' in raw_str.lower() or "not exists" in raw_str.lower():
                 return {
                     "ok": False,
-                    "phone": number,
+                    "phone": target_number,
                     "message": "Este número não possui WhatsApp ativo (telefone fixo ou não cadastrado).",
                 }
             msg_val = data.get("message") or data.get("error") or data.get("raw") or ""
             detail = (", ".join(str(x) for x in msg_val) if isinstance(msg_val, list) else str(msg_val))[:200]
-        return {"ok": False, "phone": number, "message": f"Falha no envio (HTTP {code}){': ' + detail if detail else ''}."}
+        return {"ok": False, "phone": target_number, "message": f"Falha no envio (HTTP {code}){': ' + detail if detail else ''}."}
     except Exception as e:
-        return {"ok": False, "phone": number, "message": f"Erro de conexão: {_err_detail(e)}"}
+        return {"ok": False, "phone": target_number, "message": f"Erro de conexão: {_err_detail(e)}"}
 
 
 def _extract_message_text(msg_obj: Any) -> str:
@@ -429,11 +480,33 @@ def _extract_message_text(msg_obj: Any) -> str:
     return ""
 
 
+def is_individual_phone(phone: str) -> bool:
+    """Retorna True apenas para números individuais reais (E.164: 10 a 15 dígitos; bloqueia grupos/canais 120363...)."""
+    d = normalize_whatsapp_number(phone)
+    if not d or not d.isdigit():
+        return False
+    if not (10 <= len(d) <= 15):
+        return False
+    if d.startswith("120363"):
+        return False
+    return True
+
+
 def _jid_to_digits(jid: str) -> str:
-    if not jid or "@g.us" in jid or "@broadcast" in jid or "status@" in jid or "@lid" in jid:
+    s = str(jid or "").strip().lower()
+    if not s:
         return ""
-    raw = str(jid).split("@")[0].split(":")[0]
-    return normalize_whatsapp_number(raw)
+    # Bloqueia grupos (@g.us), canais (@newsletter), listas (@broadcast), status e @lid
+    if any(bad in s for bad in ("@g.us", "@newsletter", "@broadcast", "status@", "@lid", "@call")):
+        return ""
+    # Se tiver domínio explícito, aceita apenas contatos individuais (@s.whatsapp.net ou @c.us)
+    if "@" in s and not s.endswith(("@s.whatsapp.net", "@c.us")):
+        return ""
+    user_part = s.split("@")[0].split(":")[0]
+    if "-" in user_part:
+        return ""
+    d = normalize_whatsapp_number(user_part)
+    return d if is_individual_phone(d) else ""
 
 
 def extract_phone_from_key(key_obj: Any, fallback_obj: Any = None) -> str:
@@ -640,9 +713,13 @@ def send_media(base_url: str, apikey: str, instance: str, phone: str,
         raw_b64 = raw_b64.split(",", 1)[1]
     if not raw_b64:
         return {"ok": False, "message": "Arquivo vazio."}
+    resolved = resolve_whatsapp_number(url, key, inst, number)
+    if resolved["checked"] and resolved["exists"] is False:
+        return {"ok": False, "phone": number, "message": "Este número não possui WhatsApp ativo."}
+    target_number = resolved["number"] or number
     mtype = mediatype if mediatype in ("image", "document", "video") else "document"
     payload = {
-        "number": number,
+        "number": target_number,
         "mediatype": mtype,
         "mimetype": mimetype or ("image/png" if mtype == "image" else "application/pdf"),
         "caption": (caption or "").strip(),
@@ -654,11 +731,13 @@ def send_media(base_url: str, apikey: str, instance: str, phone: str,
         if code in (200, 201):
             msg_id = ""
             if isinstance(data, dict) and isinstance(data.get("key"), dict):
-                msg_id = str(data["key"].get("id") or "")
-            return {"ok": True, "phone": number, "msg_id": msg_id, "message": "Mídia enviada com sucesso."}
+                msg_id = str(data["key"].get("id") or "").strip()
+            if not msg_id:
+                return {"ok": False, "phone": target_number, "message": "O WhatsApp não confirmou o envio da mídia no celular."}
+            return {"ok": True, "phone": target_number, "msg_id": msg_id, "message": "Mídia enviada com sucesso."}
         detail = ""
         if isinstance(data, dict):
             detail = str(data.get("message") or data.get("error") or data.get("raw") or "")[:160]
-        return {"ok": False, "phone": number, "message": f"Falha ao enviar mídia (HTTP {code}){': ' + detail if detail else ''}."}
+        return {"ok": False, "phone": target_number, "message": f"Falha ao enviar mídia (HTTP {code}){': ' + detail if detail else ''}."}
     except Exception as e:
-        return {"ok": False, "phone": number, "message": f"Erro de conexão: {_err_detail(e)}"}
+        return {"ok": False, "phone": target_number, "message": f"Erro de conexão: {_err_detail(e)}"}
