@@ -458,14 +458,33 @@ def _extract_message_text(msg_obj: Any) -> str:
     ext = msg_obj.get("extendedTextMessage")
     if isinstance(ext, dict) and isinstance(ext.get("text"), str):
         return ext["text"].strip()
+    doc = msg_obj.get("documentMessage")
+    if not isinstance(doc, dict):
+        dwc = msg_obj.get("documentWithCaptionMessage")
+        if isinstance(dwc, dict) and isinstance(dwc.get("message"), dict):
+            doc = dwc["message"].get("documentMessage")
+    if isinstance(doc, dict):
+        fname = str(doc.get("fileName") or doc.get("title") or "").strip()
+        cap = str(doc.get("caption") or "").strip()
+        tag = f"[Documento: {fname}]" if fname else "[Documento]"
+        return f"{tag} {cap}".strip() if cap else tag
+    loc = msg_obj.get("locationMessage")
+    if isinstance(loc, dict):
+        lat = loc.get("degreesLatitude")
+        lon = loc.get("degreesLongitude")
+        lname = str(loc.get("name") or loc.get("address") or "").strip()
+        coords = f"{lat},{lon}" if (lat is not None and lon is not None) else ""
+        detail = " · ".join(x for x in (lname, coords) if x)
+        return f"[Localização] {detail}".strip() if detail else "[Localização]"
+    ct = msg_obj.get("contactMessage")
+    if isinstance(ct, dict):
+        cname = str(ct.get("displayName") or "").strip()
+        return f"[Contato] {cname}".strip() if cname else "[Contato]"
     for media_key, fallback_lbl in (
         ("imageMessage", "[Imagem]"),
         ("videoMessage", "[Vídeo]"),
-        ("documentMessage", "[Documento]"),
         ("audioMessage", "[Áudio]"),
         ("stickerMessage", "[Figurinha]"),
-        ("locationMessage", "[Localização]"),
-        ("contactMessage", "[Contato]"),
     ):
         part = msg_obj.get(media_key)
         if isinstance(part, dict):
@@ -664,12 +683,13 @@ def get_media_base64(base_url: str, apikey: str, instance: str, msg_id: str,
             if code in (200, 201) and isinstance(data, dict):
                 b64 = str(data.get("base64") or "").strip()
                 if b64:
-                    mime = str(data.get("mimetype") or data.get("mimeType") or "audio/ogg").strip()
+                    mime = str(data.get("mimetype") or data.get("mimeType") or "application/octet-stream").strip()
+                    fname = str(data.get("fileName") or "").strip()
                     if b64.startswith("data:"):
                         data_url = b64
                     else:
                         data_url = f"data:{mime};base64,{b64}"
-                    res_obj = {"data_url": data_url, "mimetype": mime}
+                    res_obj = {"data_url": data_url, "mimetype": mime, "filename": fname}
                     if len(_MEDIA_CACHE) > 60:
                         _MEDIA_CACHE.clear()
                     _MEDIA_CACHE[ck] = res_obj
