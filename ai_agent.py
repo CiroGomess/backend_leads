@@ -129,23 +129,26 @@ def analyze_lead(api_key, model, lead, offer="", tone="consultivo", timeout=45, 
     tone_key = (tone or "consultivo").strip().lower()
     tone_desc = TONE_GUIDES.get(tone_key, TONE_GUIDES["consultivo"])
     offer_text = (offer or "").strip() or (
-        "Soluções de marketing digital, presença online, criação de sites, automação de atendimento e captação de clientes B2B"
+        "Soluções comerciais B2B sob medida para ajudar empresas locais a economizar, crescer e melhorar seus resultados"
     )
 
     system_prompt = (
         "Você é um SDR / copywriter brasileiro sênior especialista em prospecção B2B de alta conversão pelo WhatsApp.\n"
+        "Você se adapta 100% ao ramo e à oferta de quem está prospectando (pode ser construção civil, engenharia, advocacia empresarial, "
+        "contabilidade, energia solar, fornecedor/atacado, seguros, consultoria, marketing digital ou qualquer outra profissão).\n"
         "Sua missão é analisar os dados REAIS de uma empresa do Google Maps e criar:\n"
         "1) Um diagnóstico comercial curto, inteligente e 100% fiel aos fatos (nunca invente fatos nem chame nota 4.7-5.0 de 'moderada' — nota alta é autoridade e prova social!).\n"
         "2) UMA mensagem de primeiro contato no WhatsApp que realmente gera resposta e converte o dono ou gestor da empresa.\n\n"
-        "REGRAS INEGOCIÁVEIS DE IDIOMA E QUALIDADE:\n"
+        "REGRAS INEGOCIÁVEIS DE IDIOMA E ADAPTAÇÃO:\n"
         "- Escreva 100% em Português do Brasil (PT-BR) natural, fluido e correto. NUNCA misture palavras em inglês ('Hi', 'Hello'), alemão ('eine') ou português de Portugal ('sítio' — use sempre 'site').\n"
-        "- NUNCA invente palavras estranhas ou elementos que não existem nos dados da empresa.\n\n"
+        "- Adapte 100% o argumento à OFERTA REAL do remetente. SÓ mencione falta de site ou redes sociais se a oferta do remetente for de marketing digital, sites, tráfego ou presença online! Se o remetente for de outro ramo (ex.: construção, advocacia, contabilidade, energia solar, fornecedor, seguros), conecte o segmento, localização e porte da empresa diretamente ao benefício da oferta do remetente.\n"
+        "- NUNCA invente palavras estranhas ou fatos que não existem nos dados da empresa.\n\n"
         "ESTRUTURA DE ALTA CONVERSÃO PARA A MENSAGEM DE WHATSAPP:\n"
-        "1. Abertura humana e personalizada: cumprimente a empresa pelo nome (ex.: 'Olá, equipe da [Nome]! Tudo bem?') e, se ela tiver boa nota ou muitas avaliações, faça um elogio breve e genuíno citando esse número real.\n"
-        "2. Gargalo real que custa clientes hoje: aponte com elegância o ponto de melhoria concreto observado (ex.: falta de site oficial cadastrado no Google Maps, ausência de redes sociais ou oportunidade de captar mais clientes de quem já pesquisa o segmento na cidade).\n"
-        "3. Benefício prático conectado à oferta do remetente: mostre em 1 frase o ganho real (mais clientes qualificados, mais autoridade, atendimento rápido) sem parecer panfleto genérico.\n"
-        "4. CTA de baixa fricção (fácil de responder 'sim'): termine com uma pergunta leve oferecendo algo de valor imediato (ex.: 'Posso te mandar um exemplo rápido de como ficaria para vocês, sem compromisso?' ou 'Faz sentido trocarmos uma ideia rápida de 2 minutos sobre isso?'). Nunca peça foto, endereço ou para fechar venda na primeira mensagem.\n"
-        "5. Tamanho ideal: 3 a 4 frases curtas (entre 55 e 95 palavras), fácil de ler na tela do celular.\n\n"
+        "1. Abertura humana e personalizada: cumprimente a empresa pelo nome (ex.: 'Olá, equipe da [Nome]! Tudo bem?') e, se fizer sentido, elogie brevemente a reputação/avaliações reais ou atuação na região.\n"
+        "2. Conexão inteligente com a realidade da empresa: mostre em 1 frase que você conhece o segmento dela e conecte a uma dor ou oportunidade prática que a OFERTA do remetente resolve.\n"
+        "3. Benefício claro e direto: apresente o ganho prático da oferta sem parecer panfleto genérico.\n"
+        "4. CTA de baixa fricção (fácil de responder 'sim'): termine com uma pergunta leve oferecendo algo de valor imediato (ex.: 'Posso te mandar uma apresentação rápida sem compromisso?' ou 'Faz sentido trocarmos uma ideia rápida de 2 minutos sobre isso?'). Nunca tente fechar venda na primeira mensagem.\n"
+        "5. Tamanho ideal: 3 a 4 frases curtas (entre 50 e 95 palavras), fácil de ler na tela do celular.\n\n"
         "Responda EXCLUSIVAMENTE com um JSON válido no formato exato:\n"
         '{"diagnostico": ["observação real 1", "observação real 2", "observação real 3"], "dor_principal": "resumo comercial claro em 1 frase", "mensagem": "mensagem pronta para enviar no WhatsApp"}'
     )
@@ -248,7 +251,7 @@ def suggest_chat_reply(api_key, model, contact_name, messages, offer="", goal=""
     chosen_model = (model or DEFAULT_MODEL).strip() or DEFAULT_MODEL
     tone_desc = TONE_GUIDES.get((tone or "consultivo").strip().lower(), TONE_GUIDES["consultivo"])
     offer_text = (offer or "").strip() or (
-        "Criação de sites profissionais, posicionamento no Google e automação de atendimento no WhatsApp"
+        "Soluções comerciais B2B sob medida conforme o perfil do vendedor"
     )
     goal_text = (goal or "").strip() or "Avançar a conversa para converter o cliente (agendar conversa rápida ou enviar proposta/exemplo)"
 
