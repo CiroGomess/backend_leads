@@ -443,3 +443,56 @@ def get_account_credits(api_key, timeout=12):
             out["is_free_tier"] = bool(d.get("is_free_tier"))
 
     return out
+
+
+_PRICING_CACHE: dict = {"ts": 0.0, "models": {}}
+
+
+def get_models_pricing(api_key="", ttl=1800, timeout=15):
+    """Busca preços reais por 1M de tokens e janela de contexto direto da API pública da OpenRouter (`/api/v1/models`)."""
+    import time as _time
+    now = _time.time()
+    if _PRICING_CACHE["models"] and (now - _PRICING_CACHE["ts"]) < ttl:
+        return _PRICING_CACHE["models"]
+
+    headers = {
+        "Accept": "application/json",
+        "User-Agent": "MapsLeadsB2B/2.5",
+    }
+    if (api_key or "").strip():
+        headers["Authorization"] = f"Bearer {api_key.strip()}"
+
+    req = urllib.request.Request("https://openrouter.ai/api/v1/models", headers=headers, method="GET")
+    pricing_map = {}
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = json.loads(resp.read().decode("utf-8", "replace"))
+        items = raw.get("data") if isinstance(raw, dict) else []
+        for item in items or []:
+            if not isinstance(item, dict):
+                continue
+            mid = str(item.get("id") or "").strip()
+            if not mid:
+                continue
+            pr = item.get("pricing") if isinstance(item.get("pricing"), dict) else {}
+            try:
+                p_in = float(pr.get("prompt") or 0) * 1_000_000
+                p_out = float(pr.get("completion") or 0) * 1_000_000
+            except (ValueError, TypeError):
+                p_in, p_out = 0.0, 0.0
+            if p_in < 0:
+                p_in = 0.0
+            if p_out < 0:
+                p_out = 0.0
+            pricing_map[mid] = {
+                "prompt_per_m": round(p_in, 4),
+                "completion_per_m": round(p_out, 4),
+                "context_length": int(item.get("context_length") or 0),
+                "is_free": (p_in == 0.0 and p_out == 0.0),
+            }
+        if pricing_map:
+            _PRICING_CACHE["ts"] = now
+            _PRICING_CACHE["models"] = pricing_map
+    except Exception:
+        pass
+    return _PRICING_CACHE["models"]

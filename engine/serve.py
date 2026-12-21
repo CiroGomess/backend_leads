@@ -1638,11 +1638,13 @@ class Handler(BaseHTTPRequestHandler):
             model = saved_model or cur_env.get("OPENROUTER_MODEL", "").strip() or getattr(self.server, "openrouter_model", ai_agent.DEFAULT_MODEL)
             credits = ai_agent.get_account_credits(key) if key else {"ok": False, "error": "OPENROUTER_API_KEY não configurada."}
             usage = self.server.store.get_ai_usage_summary()
+            all_prices = ai_agent.get_models_pricing(key)
             return self.reply(200, {
                 "configured": bool(key),
                 "active_model": model,
                 "credits": credits,
                 "usage": usage,
+                "model_prices": all_prices,
             })
         if path == "/api/v1/types":
             return self.reply(200, TYPES)
