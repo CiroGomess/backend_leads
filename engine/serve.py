@@ -1647,6 +1647,19 @@ class Handler(BaseHTTPRequestHandler):
                 "model": model,
                 "provider": "OpenRouter",
             })
+        if path == "/api/v1/ai/profile":
+            sess = self.current_session()
+            owner = (sess["username"] if sess else "local").strip().lower()
+            raw_prof = self.server.store.get_setting(f"ai_profile:{owner}", "")
+            prof = {}
+            if raw_prof:
+                try:
+                    parsed = json.loads(raw_prof)
+                    if isinstance(parsed, dict):
+                        prof = parsed
+                except ValueError:
+                    prof = {}
+            return self.reply(200, {"profile": prof})
         if path == "/api/v1/admin/ai-dashboard":
             if not self.require_admin():
                 return
@@ -2149,6 +2162,26 @@ class Handler(BaseHTTPRequestHandler):
             self.server.openrouter_model = new_model
             log(f"Modelo OpenRouter atualizado pelo admin: {new_model}")
             return self.reply(200, {"ok": True, "model": new_model})
+        if path == "/api/v1/ai/profile":
+            body = self.body()
+            if body is _REPLIED:
+                return
+            if not isinstance(body, dict):
+                return self.fail(400, "Corpo JSON inválido.")
+            sess = self.current_session()
+            owner = (sess["username"] if sess else "local").strip().lower()
+            prof = {
+                "senderType": "freelancer" if body.get("senderType") == "freelancer" else "company",
+                "companyName": str(body.get("companyName") or "").strip()[:160],
+                "businessArea": str(body.get("businessArea") or "").strip()[:160],
+                "differential": str(body.get("differential") or "").strip()[:400],
+                "presetId": str(body.get("presetId") or "").strip()[:60],
+                "offerRaw": str(body.get("offerRaw") or "").strip()[:1500],
+                "offer": str(body.get("offer") or "").strip()[:2200],
+                "tone": str(body.get("tone") or "consultivo").strip()[:32],
+            }
+            self.server.store.set_setting(f"ai_profile:{owner}", json.dumps(prof, ensure_ascii=False))
+            return self.reply(200, {"ok": True, "profile": prof})
         if path == "/api/v1/ai/analyze-lead":
             body = self.body()
             if body is _REPLIED:
