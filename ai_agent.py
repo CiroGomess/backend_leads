@@ -273,8 +273,9 @@ def suggest_chat_reply(api_key, model, contact_name, messages, offer="", goal=""
         "- Se o cliente enviou uma mensagem automática de recepção/horário, reconheça educadamente pelo nome (se houver) e direcione com naturalidade para o responsável ou para a proposta.\n"
         "- Seja curto e conversacional (2 a 4 frases, 35 a 80 palavras), fácil de ler no WhatsApp, sem parecer texto robótico.\n"
         "- Termine com uma pergunta leve de avanço (CTA de baixa fricção).\n"
+        "- Classifique também a etapa comercial exata dessa conversa em 'etapa_sugerida' usando UMA destas opções: 'abordado', 'respondeu', 'reuniao', 'proposta', 'fechado', 'perdido'.\n"
         "- Responda APENAS com um JSON válido no formato exato:\n"
-        '{"temperatura": "Quente | Morno | Frio | Automática", "leitura": "análise objetiva em 1-2 frases do momento da conversa", "resposta": "texto pronto para colar no campo do WhatsApp"}'
+        '{"temperatura": "Quente | Morno | Frio | Automática", "etapa_sugerida": "abordado|respondeu|reuniao|proposta|fechado|perdido", "leitura": "análise objetiva em 1-2 frases do momento da conversa", "resposta": "texto pronto para colar no campo do WhatsApp"}'
     )
 
     user_prompt = (
@@ -343,10 +344,14 @@ def suggest_chat_reply(api_key, model, contact_name, messages, offer="", goal=""
         parsed = _extract_json_block(content)
         model_used = data.get("model") or current_model
         if parsed and str(parsed.get("resposta") or parsed.get("mensagem") or "").strip():
+            valid_stages = ("novo", "abordado", "respondeu", "reuniao", "proposta", "fechado", "perdido")
+            raw_stage = str(parsed.get("etapa_sugerida") or "").strip().lower()
+            etapa = raw_stage if raw_stage in valid_stages else ""
             return {
                 "ok": True,
                 "model": model_used,
                 "temperatura": str(parsed.get("temperatura") or "Morno").strip(),
+                "etapa_sugerida": etapa,
                 "leitura": str(parsed.get("leitura") or "Análise concluída com base no histórico da conversa.").strip(),
                 "resposta": str(parsed.get("resposta") or parsed.get("mensagem") or "").strip(),
             }
