@@ -529,21 +529,33 @@ def _jid_to_digits(jid: str) -> str:
 
 
 def extract_phone_from_key(key_obj: Any, fallback_obj: Any = None) -> str:
-    """Extrai o telefone real mesmo quando o WhatsApp Business usa @lid (olhando remoteJidAlt / senderPn)."""
+    """Extrai o telefone real APENAS de chats individuais 1-a-1 (suporta @lid via remoteJidAlt/senderPn).
+
+    Bloqueia 100% mensagens de grupos (@g.us), canais (@newsletter), transmissões (@broadcast/status@)
+    e qualquer mensagem que possua `participant` / `participantAlt` (exclusivos de grupos/comunidades).
+    """
     k = key_obj if isinstance(key_obj, dict) else {}
     f = fallback_obj if isinstance(fallback_obj, dict) else {}
+
+    # 1. Rejeita imediatamente se remoteJid for grupo, canal, status ou broadcast
+    raw_remote = str(k.get("remoteJid") or f.get("remoteJid") or "").strip().lower()
+    if any(bad in raw_remote for bad in ("@g.us", "@newsletter", "@broadcast", "status@", "@call")):
+        return ""
+
+    # 2. Em chats 1-a-1 não existe participant; presença indica grupo/comunidade/lista
+    if k.get("participant") or k.get("participantAlt") or f.get("participant"):
+        return ""
+
+    # 3. Extrai o telefone real (incluindo fallback remoteJidAlt/senderPn para contas Business @lid)
     for candidate in (
         k.get("remoteJid"),
         k.get("remoteJidAlt"),
         k.get("senderPn"),
-        k.get("participantAlt"),
-        k.get("participant"),
         f.get("remoteJid"),
         f.get("remoteJidAlt"),
-        f.get("sender"),
     ):
         d = _jid_to_digits(str(candidate or ""))
-        if d and len(d) >= 10:
+        if d and is_individual_phone(d):
             return d
     return ""
 
