@@ -496,3 +496,167 @@ def get_models_pricing(api_key="", ttl=1800, timeout=15):
     except Exception:
         pass
     return _PRICING_CACHE["models"]
+
+
+def generate_lead_email(
+    api_key,
+    model,
+    lead,
+    offer="",
+    tone="consultivo",
+    sender_name="",
+    brand_color="#2563eb",
+    custom_instructions="",
+    timeout=55,
+    referer="http://localhost:3000",
+):
+    """Analisa uma empresa e gera Assunto + HTML responsivo (Web e Mobile) focado em conversão B2B."""
+    import resend_email
+
+    key = (api_key or "").strip()
+    if not key:
+        return {
+            "ok": False,
+            "error": "OPENROUTER_API_KEY não configurada no backend/.env.",
+        }
+
+    chosen_model = (model or DEFAULT_MODEL).strip() or DEFAULT_MODEL
+    tone_desc = TONE_GUIDES.get((tone or "consultivo").strip().lower(), TONE_GUIDES["consultivo"])
+    offer_text = (offer or "").strip() or (
+        "Soluções comerciais B2B sob medida para ajudar empresas locais a crescer e atrair novos clientes"
+    )
+    lead = lead if isinstance(lead, dict) else {}
+    title = str(lead.get("title") or "Empresa").strip()
+    color = brand_color if re.match(r"^#[0-9a-fA-F]{6}$", brand_color or "") else "#2563eb"
+    sender_label = (sender_name or "").strip() or "Equipe Comercial"
+    extra_style = (custom_instructions or "").strip()
+
+    system_prompt = (
+        "Você é um designer de e-mails comerciais e copywriter B2B brasileiro sênior.\n"
+        "Sua tarefa é analisar os dados reais de uma empresa do Google Maps e criar um e-mail comercial HTML "
+        "moderno, elegante, curto, escaneável e 100% responsivo (perfeito em Web/Desktop e em Mobile 375px).\n\n"
+        "REGRAS DE COPY (PT-BR):\n"
+        "- Escreva 100% em Português do Brasil natural, sem palavras em inglês ou clichês de spam ('PROMOÇÃO IMPERDÍVEL', 'CLIQUE AQUI GRÁTIS').\n"
+        "- Assunto (subject): curto, curioso e profissional (4 a 9 palavras), mencionando o nome da empresa ou segmento.\n"
+        "- Preheader: frase curta de resumo (6 a 12 palavras) que aparece na caixa de entrada.\n"
+        "- Corpo: abertura personalizada para a empresa real, 1 parágrafo conectando a oferta à realidade dela, "
+        "2 a 3 tópicos curtos de benefício prático (com ícones sutis ou marcadores limpos) e 1 CTA claro de baixa fricção.\n"
+        "- Adapte 100% à OFERTA REAL do remetente (não fale de criação de site se a oferta for de outro ramo!).\n\n"
+        "REGRAS DE HTML RESPONSIVO (WEB + MOBILE):\n"
+        f"- Use cor de destaque principal {color} e paleta neutra limpa (#f1f5f9 fundo, #ffffff card, #0f172a títulos, #334155 texto, #64748b rodapé).\n"
+        "- Use layout baseado em <table> com inline CSS, width='100%' e max-width:580px centralizado, padding confortável, "
+        "border-radius:16px, tipografia system-ui/sans-serif, botões com padding generoso (12px 22px) que funcionam bem no toque do celular.\n"
+        "- NÃO use JavaScript, <form>, imagens externas quebradas ou fontes externas pesadas.\n"
+        "- Inclua meta viewport e um rodapé discreto com a assinatura do remetente e aviso educado de descadastro ('Se preferir não receber novas mensagens, basta responder este e-mail').\n\n"
+        "Responda EXCLUSIVAMENTE com um JSON válido no formato exato:\n"
+        '{"assunto": "Assunto do e-mail", "preheader": "Resumo curto", '
+        '"diagnostico": ["ponto real 1", "ponto real 2"], '
+        '"dor_principal": "oportunidade em 1 frase", '
+        '"html": "<!DOCTYPE html>...", '
+        '"texto": "versão texto puro do e-mail"}'
+    )
+
+    user_prompt = (
+        f"REMETENTE / ASSINATURA: {sender_label}\n"
+        f"COR DA MARCA: {color}\n"
+        f"SERVIÇO / PROPOSTA QUE EU VENDO:\n{offer_text}\n\n"
+        f"TOM DE VOZ DESEJADO:\n{tone_desc}\n\n"
+        + (f"PERSONALIZAÇÃO EXTRA SOLICITADA PELO USUÁRIO:\n{extra_style}\n\n" if extra_style else "")
+        + f"DADOS REAIS DA EMPRESA (GOOGLE MAPS):\n{_lead_summary(lead)}\n\n"
+        "Gere o JSON completo com assunto, preheader, diagnostico, dor_principal, html (responsivo web/mobile) e texto."
+    )
+
+    models_to_try = [chosen_model]
+    if chosen_model.endswith(":free") or chosen_model == "openrouter/free":
+        for fb in FREE_FALLBACK_MODELS:
+            if fb not in models_to_try:
+                models_to_try.append(fb)
+
+    last_error = ""
+    for current_model in models_to_try:
+        payload = {
+            "model": current_model,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            "temperature": 0.45,
+        }
+        req = urllib.request.Request(
+            OPENROUTER_URL,
+            data=json.dumps(payload).encode("utf-8"),
+            method="POST",
+            headers={
+                "Authorization": f"Bearer {key}",
+                "Content-Type": "application/json",
+                "HTTP-Referer": referer or "http://localhost:3000",
+                "X-Title": "Maps Leads B2B",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8", "replace"))
+        except urllib.error.HTTPError as e:
+            err_body = ""
+            try:
+                err_body = e.read().decode("utf-8", "replace")
+                msg = json.loads(err_body).get("error", {}).get("message") or err_body[:240]
+            except Exception:
+                msg = err_body[:240] or f"HTTP {e.code}"
+            last_error = f"Erro OpenRouter (HTTP {e.code}): {msg}"
+            if e.code in (429, 404, 500, 502, 503, 504):
+                continue
+            return {"ok": False, "error": last_error, "model": current_model}
+        except Exception as e:
+            return {"ok": False, "error": f"Falha ao chamar OpenRouter: {type(e).__name__}: {e}", "model": current_model}
+
+        choices = data.get("choices") or []
+        msg_obj = (choices[0] or {}).get("message") if choices else {}
+        content = str((msg_obj or {}).get("content") or (msg_obj or {}).get("reasoning") or "").strip()
+        if not content:
+            last_error = "Resposta vazia da IA."
+            continue
+
+        parsed = _extract_json_block(content) or {}
+        assunto = str(parsed.get("assunto") or parsed.get("subject") or f"Uma ideia prática para a {title}").strip()
+        preheader = str(parsed.get("preheader") or "").strip()
+        diag = parsed.get("diagnostico") or []
+        if isinstance(diag, str):
+            diag = [diag]
+        diag = [str(x).strip() for x in diag if str(x).strip()][:4]
+        dor = str(parsed.get("dor_principal") or "Oportunidade comercial identificada para esta empresa.").strip()
+        html_out = str(parsed.get("html") or "").strip()
+        texto_out = str(parsed.get("texto") or "").strip()
+
+        if not html_out or "<" not in html_out:
+            fallback_txt = texto_out or re.sub(r"```[a-zA-Z]*|```", "", content).strip()
+            html_out = resend_email.wrap_plain_text_as_html(
+                subject=assunto,
+                body_text=fallback_txt,
+                lead_title=title,
+                sender_name=sender_label,
+                brand_color=color,
+            )
+        elif "<html" not in html_out.lower():
+            html_out = (
+                "<!DOCTYPE html><html lang='pt-BR'><head><meta charset='UTF-8'/>"
+                "<meta name='viewport' content='width=device-width,initial-scale=1.0'/></head>"
+                f"<body style='margin:0;padding:16px;background:#f1f5f9;font-family:-apple-system,Segoe UI,Roboto,Arial,sans-serif;'>{html_out}</body></html>"
+            )
+
+        if not texto_out:
+            texto_out = resend_email.html_to_plain_text(html_out)
+
+        return {
+            "ok": True,
+            "model": data.get("model") or current_model,
+            "assunto": assunto,
+            "preheader": preheader,
+            "diagnostico": diag or [f"Análise comercial concluída para {title}."],
+            "dor_principal": dor,
+            "html": html_out,
+            "texto": texto_out,
+            "usage": data.get("usage") or {},
+        }
+
+    return {"ok": False, "error": last_error or "Não foi possível gerar o e-mail com a IA.", "model": chosen_model}

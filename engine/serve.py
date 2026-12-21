@@ -25,7 +25,7 @@ _BACKEND_DIR = os.path.dirname(_ENGINE_DIR)
 for _p in (_ENGINE_DIR, _BACKEND_DIR):
     if _p not in sys.path:
         sys.path.insert(0, _p)
-import ai_agent, auth, browser, campaign_worker, database, evolution, jobs, ui, users  # noqa: E402
+import ai_agent, auth, browser, campaign_worker, database, email_campaign_worker, evolution, jobs, resend_email, ui, users  # noqa: E402
 
 for _stream in (sys.stdout, sys.stderr):  # ✓ and accented names on a Windows cp1252 console
     try:
@@ -80,6 +80,7 @@ ENV_KEYS = (
     "DATABASE_URL", "PGHOST", "PGPORT", "PGUSER", "PGPASSWORD", "PGDATABASE",
     "EVOLUTION_API_URL", "EVOLUTION_API_KEY", "EVOLUTION_INSTANCE_PREFIX",
     "OPENROUTER_API_KEY", "OPENROUTER_MODEL",
+    "RESEND_API_KEY", "RESEND_FROM",
 )
 
 
@@ -94,6 +95,7 @@ _login_attempts, _login_lock = {}, threading.Lock()
 _webhook_registered, _webhook_lock = set(), threading.Lock()
 USER_PATH = re.compile(r"^/api/v1/users/([0-9a-f-]{36})(/toggle)?$")
 CAMP_CANCEL_PATH = re.compile(r"^/api/v1/whatsapp/campaigns/([0-9a-f-]{36})/cancel$")
+EMAIL_CAMP_CANCEL_PATH = re.compile(r"^/api/v1/email/campaigns/([0-9a-f-]{36})/cancel$")
 MAX_BODY = 12 << 20  # 12 MB (suporta envio de PDFs/imagens em base64 no chat WhatsApp)
 LOCAL = r"(localhost|127\.0\.0\.1|\[::1\])"
 HOST_OK = re.compile(rf"^{LOCAL}(:\d{{1,5}})?$", re.I)
@@ -1684,6 +1686,50 @@ class Handler(BaseHTTPRequestHandler):
                 "usage": usage,
                 "model_prices": all_prices,
             })
+        if path == "/api/v1/email/status":
+            sess = self.current_session()
+            owner = sess["username"] if sess else "local"
+            cur_env = read_env()
+            rkey = cur_env.get("RESEND_API_KEY", "").strip() or getattr(self.server, "resend_api_key", "")
+            saved_from = self.server.store.get_setting("resend_from_email", "")
+            rfrom = saved_from or cur_env.get("RESEND_FROM", "").strip() or getattr(self.server, "resend_from", "") or resend_email.DEFAULT_FROM_EMAIL
+            daily_limit = self.server.store.get_email_daily_limit()
+            sent_today = self.server.store.count_email_sent_today(owner)
+            return self.reply(200, {
+                "configured": bool(rkey),
+                "from_email": rfrom,
+                "daily_limit": daily_limit,
+                "sent_today": sent_today,
+                "remaining_today": max(0, daily_limit - sent_today),
+            })
+        if path == "/api/v1/email/sent":
+            sess = self.current_session()
+            owner = sess["username"] if sess else "local"
+            daily_limit = self.server.store.get_email_daily_limit()
+            sent_today = self.server.store.count_email_sent_today(owner)
+            return self.reply(200, {
+                "items": self.server.store.list_email_sent(owner),
+                "daily_limit": daily_limit,
+                "sent_today": sent_today,
+                "remaining_today": max(0, daily_limit - sent_today),
+            })
+        if path == "/api/v1/email/campaigns":
+            sess = self.current_session()
+            owner = sess["username"] if sess else "local"
+            return self.reply(200, {"campaigns": self.server.store.list_email_campaigns(owner)})
+        if path == "/api/v1/admin/email-settings":
+            if not self.require_admin():
+                return
+            cur_env = read_env()
+            rkey = cur_env.get("RESEND_API_KEY", "").strip() or getattr(self.server, "resend_api_key", "")
+            saved_from = self.server.store.get_setting("resend_from_email", "")
+            rfrom = saved_from or cur_env.get("RESEND_FROM", "").strip() or getattr(self.server, "resend_from", "") or resend_email.DEFAULT_FROM_EMAIL
+            return self.reply(200, {
+                "configured": bool(rkey),
+                "daily_limit": self.server.store.get_email_daily_limit(),
+                "from_email": rfrom,
+                "sent_today_total": self.server.store.count_email_sent_today(""),
+            })
         if path == "/api/v1/types":
             return self.reply(200, TYPES)
         if path == "/login":
@@ -2187,6 +2233,188 @@ class Handler(BaseHTTPRequestHandler):
             self.server.openrouter_model = new_model
             log(f"Modelo OpenRouter atualizado pelo admin: {new_model}")
             return self.reply(200, {"ok": True, "model": new_model})
+        if path == "/api/v1/admin/email-settings":
+            if not self.require_admin():
+                return
+            body = self.body()
+            if body is _REPLIED:
+                return
+            if not isinstance(body, dict):
+                return self.fail(400, "Corpo JSON inválido.")
+            out = {"ok": True}
+            if "daily_limit" in body:
+                try:
+                    lim = int(body["daily_limit"])
+                    if lim < 1 or lim > 5000:
+                        return self.fail(422, "O limite diário de e-mails deve estar entre 1 e 5000.")
+                    out["daily_limit"] = self.server.store.set_email_daily_limit(lim)
+                except (ValueError, TypeError):
+                    return self.fail(422, "Informe um número inteiro válido para daily_limit.")
+            else:
+                out["daily_limit"] = self.server.store.get_email_daily_limit()
+            if "from_email" in body:
+                fe = str(body.get("from_email") or "").strip()[:200]
+                self.server.store.set_setting("resend_from_email", fe)
+                out["from_email"] = fe or resend_email.DEFAULT_FROM_EMAIL
+            else:
+                out["from_email"] = self.server.store.get_setting("resend_from_email", "") or resend_email.DEFAULT_FROM_EMAIL
+            log(f"Configurações de E-mail atualizadas pelo admin: limite={out['daily_limit']}/dia")
+            return self.reply(200, out)
+        if path == "/api/v1/ai/generate-email":
+            body = self.body()
+            if body is _REPLIED:
+                return
+            if not isinstance(body, dict):
+                return self.fail(400, "Corpo JSON inválido.")
+            lead = body.get("lead")
+            if not isinstance(lead, dict) or not str(lead.get("title") or "").strip():
+                return self.fail(422, "Informe os dados da empresa (lead.title) para gerar o e-mail.")
+            sess = self.current_session()
+            owner = sess["username"] if sess else "local"
+            cur_env = read_env()
+            api_key = cur_env.get("OPENROUTER_API_KEY", "").strip() or getattr(self.server, "openrouter_key", "")
+            saved_model = self.server.store.get_setting("ai_model", "")
+            default_model = saved_model or cur_env.get("OPENROUTER_MODEL", "").strip() or getattr(self.server, "openrouter_model", ai_agent.DEFAULT_MODEL)
+            model = str(body.get("model") or default_model).strip()
+            referer = getattr(self.server, "frontend_url", "") or "http://localhost:3000"
+            res = ai_agent.generate_lead_email(
+                api_key,
+                model,
+                lead,
+                offer=str(body.get("offer") or "").strip(),
+                tone=str(body.get("tone") or "consultivo").strip(),
+                sender_name=str(body.get("sender_name") or "").strip(),
+                brand_color=str(body.get("brand_color") or "#2563eb").strip(),
+                custom_instructions=str(body.get("custom_instructions") or "").strip(),
+                referer=referer,
+            )
+            if res.get("ok"):
+                try:
+                    self.server.store.record_ai_usage(owner, "generate_email", res.get("model") or model, res.get("usage"))
+                except Exception:
+                    pass
+            else:
+                err_txt = res.get("error") or "Falha ao gerar e-mail HTML com a IA."
+                log(f"OpenRouter generate-email erro: {err_txt}")
+                res["message"] = err_txt
+            return self.reply(200 if res.get("ok") else 400, res)
+        if path == "/api/v1/email/send":
+            body = self.body()
+            if body is _REPLIED:
+                return
+            if not isinstance(body, dict):
+                return self.fail(400, "Corpo JSON inválido.")
+            sess = self.current_session()
+            owner = sess["username"] if sess else "local"
+            daily_limit = self.server.store.get_email_daily_limit()
+            sent_today = self.server.store.count_email_sent_today(owner)
+            if sent_today >= daily_limit:
+                return self.reply(429, {
+                    "ok": False,
+                    "daily_limit_reached": True,
+                    "message": f"Limite diário de e-mails atingido ({daily_limit}/dia definido pelo administrador).",
+                })
+            to_email = resend_email.extract_primary_email(str(body.get("email") or body.get("to") or ""))
+            if not to_email:
+                return self.fail(422, "E-mail de destino inválido.")
+            if not body.get("force") and self.server.store.is_email_sent(owner, to_email):
+                return self.reply(409, {"ok": False, "already_sent": True, "message": "Já foi enviado e-mail para este endereço."})
+            cur_env = read_env()
+            rkey = cur_env.get("RESEND_API_KEY", "").strip() or getattr(self.server, "resend_api_key", "")
+            saved_from = self.server.store.get_setting("resend_from_email", "")
+            rfrom = saved_from or cur_env.get("RESEND_FROM", "").strip() or getattr(self.server, "resend_from", "") or resend_email.DEFAULT_FROM_EMAIL
+            subject = str(body.get("subject") or "").strip()
+            html_body = str(body.get("html") or "").strip()
+            text_body = str(body.get("text") or "").strip()
+            if not html_body and text_body:
+                html_body = resend_email.wrap_plain_text_as_html(
+                    subject=subject,
+                    body_text=text_body,
+                    lead_title=str(body.get("lead_title") or ""),
+                    sender_name=str(body.get("sender_name") or ""),
+                    brand_color=str(body.get("brand_color") or "#2563eb"),
+                )
+            res = resend_email.send_email(
+                api_key=rkey,
+                to_email=to_email,
+                subject=subject,
+                html_body=html_body,
+                from_email=rfrom,
+                reply_to=str(body.get("reply_to") or ""),
+                text_body=text_body,
+            )
+            if res.get("ok"):
+                phone_digits = evolution.normalize_whatsapp_number(str(body.get("phone") or "")) if body.get("phone") else ""
+                rec = self.server.store.mark_email_sent(
+                    owner,
+                    to_email,
+                    phone_digits=phone_digits,
+                    job_id=str(body.get("job_id") or ""),
+                    lead_title=str(body.get("lead_title") or ""),
+                    subject=subject,
+                    html_body=html_body,
+                    resend_id=str(res.get("id") or ""),
+                )
+                if phone_digits:
+                    self.server.store.auto_advance_crm_stage(
+                        owner, phone_digits, "abordado",
+                        company_name=str(body.get("lead_title") or ""),
+                        category=str(body.get("lead_category") or ""),
+                    )
+                res["dispatch"] = rec
+            else:
+                res["message"] = res.get("error") or "Erro ao enviar e-mail."
+            return self.reply(200 if res.get("ok") else 400, res)
+        if path == "/api/v1/email/campaigns":
+            body = self.body()
+            if body is _REPLIED:
+                return
+            if not isinstance(body, dict) or not isinstance(body.get("targets"), list) or not body["targets"]:
+                return self.fail(422, "Informe a lista de empresas (targets) para a campanha de e-mail.")
+            sess = self.current_session()
+            owner = sess["username"] if sess else "local"
+            cur_env = read_env()
+            rkey = cur_env.get("RESEND_API_KEY", "").strip() or getattr(self.server, "resend_api_key", "")
+            if not rkey:
+                return self.fail(400, "RESEND_API_KEY não configurada no backend/.env.")
+            daily_limit = self.server.store.get_email_daily_limit()
+            sent_today = self.server.store.count_email_sent_today(owner)
+            remaining_today = max(0, daily_limit - sent_today)
+            if remaining_today <= 0:
+                return self.reply(429, {
+                    "ok": False,
+                    "daily_limit_reached": True,
+                    "message": f"Limite diário de e-mails atingido ({daily_limit}/dia definido pelo administrador).",
+                })
+            capped_targets = body["targets"][:remaining_today]
+            saved_from = self.server.store.get_setting("resend_from_email", "")
+            rfrom = saved_from or cur_env.get("RESEND_FROM", "").strip() or getattr(self.server, "resend_from", "") or resend_email.DEFAULT_FROM_EMAIL
+            or_key = cur_env.get("OPENROUTER_API_KEY", "").strip() or getattr(self.server, "openrouter_key", "")
+            saved_model = self.server.store.get_setting("ai_model", "")
+            or_model = saved_model or cur_env.get("OPENROUTER_MODEL", "").strip() or getattr(self.server, "openrouter_model", ai_agent.DEFAULT_MODEL)
+            camp = self.server.store.create_email_campaign(
+                owner,
+                str(body.get("name") or "Campanha de E-mail"),
+                body.get("config") if isinstance(body.get("config"), dict) else {},
+                capped_targets,
+            )
+            self.server.email_campaign_runner.start_campaign(
+                camp["id"],
+                resend_api_key=rkey,
+                from_email=rfrom,
+                openrouter_key=or_key,
+                openrouter_model=or_model,
+                referer=getattr(self.server, "frontend_url", "") or "http://localhost:3000",
+            )
+            return self.reply(201, {"ok": True, "campaign": camp})
+        ecm = EMAIL_CAMP_CANCEL_PATH.match(path)
+        if ecm:
+            sess = self.current_session()
+            owner = sess["username"] if sess else "local"
+            cid = ecm.group(1)
+            self.server.email_campaign_runner.cancel(cid)
+            self.server.store.cancel_email_campaign(owner, cid)
+            return self.reply(200, {"ok": True})
         if path == "/api/v1/ai/profile":
             body = self.body()
             if body is _REPLIED:
@@ -2324,6 +2552,15 @@ class Handler(BaseHTTPRequestHandler):
                 return self.fail(400, "Informe o telefone para liberar reenvio.")
             self.server.store.unmark_whatsapp_sent(owner, phone_digits)
             return self.reply(200, {"ok": True, "phone_digits": phone_digits})
+        if path == "/api/v1/email/sent":
+            sess = self.current_session()
+            owner = sess["username"] if sess else "local"
+            raw_email = (urllib.parse.parse_qs(query).get("email") or [""])[0]
+            clean_email = resend_email.normalize_email(raw_email)
+            if not clean_email:
+                return self.fail(400, "Informe o e-mail para liberar reenvio.")
+            self.server.store.unmark_email_sent(owner, clean_email)
+            return self.reply(200, {"ok": True, "email": clean_email})
         if path == "/api/v1/crm/deals":
             sess = self.current_session()
             owner = sess["username"] if sess else "local"
@@ -2434,6 +2671,7 @@ def make_servers(port, store, worker, api_key="", host="127.0.0.1", web_mode=Fal
                  jwt_secret="", jwt_expire_days=auth.DEFAULT_EXPIRE_DAYS,
                  evo_url="", evo_key="", evo_prefix="mapsleads",
                  openrouter_key="", openrouter_model=ai_agent.DEFAULT_MODEL,
+                 resend_api_key="", resend_from="",
                  is_production=False, frontend_url="", backend_url=""):
     """The server on host:port. On 127.0.0.1 also one on [::1]:port when this machine has IPv6
     loopback (Windows tries ::1 first for "localhost" and waits ~2 s before falling back)."""
@@ -2465,10 +2703,13 @@ def make_servers(port, store, worker, api_key="", host="127.0.0.1", web_mode=Fal
         s.evo_prefix = evo_prefix or "mapsleads"
         s.openrouter_key = openrouter_key
         s.openrouter_model = openrouter_model or ai_agent.DEFAULT_MODEL
+        s.resend_api_key = resend_api_key
+        s.resend_from = resend_from or resend_email.DEFAULT_FROM_EMAIL
         s.is_production = bool(is_production)
         s.frontend_url = frontend_url
         s.backend_url = backend_url
         s.campaign_runner = campaign_worker.CampaignRunner(store, log)
+        s.email_campaign_runner = email_campaign_worker.EmailCampaignRunner(store, log)
     return servers
 
 
@@ -2541,6 +2782,8 @@ def main():
                                evo_prefix=env["EVOLUTION_INSTANCE_PREFIX"].strip() or "mapsleads",
                                openrouter_key=env["OPENROUTER_API_KEY"].strip(),
                                openrouter_model=env["OPENROUTER_MODEL"].strip() or ai_agent.DEFAULT_MODEL,
+                               resend_api_key=env["RESEND_API_KEY"].strip(),
+                               resend_from=env["RESEND_FROM"].strip(),
                                is_production=is_production, frontend_url=frontend_url, backend_url=backend_url)
     except OSError as e:
         sys.exit(f"✗ Não foi possível escutar em {a.host}:{port}: {e}")

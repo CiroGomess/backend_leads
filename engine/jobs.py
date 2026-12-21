@@ -479,6 +479,38 @@ class Store:
                 "created_at TEXT NOT NULL DEFAULT '')"
             )
             self.db.execute("CREATE INDEX IF NOT EXISTS idx_ai_usage_owner ON ai_usage_logs (owner_user, created_at)")
+            self.db.execute(
+                "CREATE TABLE IF NOT EXISTS email_dispatches ("
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                "owner_user TEXT NOT NULL DEFAULT '', "
+                "email TEXT NOT NULL, "
+                "phone_digits TEXT NOT NULL DEFAULT '', "
+                "job_id TEXT NOT NULL DEFAULT '', "
+                "lead_title TEXT NOT NULL DEFAULT '', "
+                "subject TEXT NOT NULL DEFAULT '', "
+                "html_body TEXT NOT NULL DEFAULT '', "
+                "resend_id TEXT NOT NULL DEFAULT '', "
+                "sent_at TEXT NOT NULL DEFAULT '', "
+                "UNIQUE(owner_user, email))"
+            )
+            self.db.execute("CREATE INDEX IF NOT EXISTS idx_email_dispatch_owner ON email_dispatches (owner_user)")
+            self.db.execute(
+                "CREATE TABLE IF NOT EXISTS email_campaigns ("
+                "id TEXT PRIMARY KEY, "
+                "owner_user TEXT NOT NULL DEFAULT '', "
+                "name TEXT NOT NULL DEFAULT '', "
+                "status TEXT NOT NULL DEFAULT 'running', "
+                "total INTEGER NOT NULL DEFAULT 0, "
+                "done INTEGER NOT NULL DEFAULT 0, "
+                "sent_ok INTEGER NOT NULL DEFAULT 0, "
+                "failed INTEGER NOT NULL DEFAULT 0, "
+                "status_text TEXT NOT NULL DEFAULT '', "
+                "config_json TEXT NOT NULL DEFAULT '{}', "
+                "targets_json TEXT NOT NULL DEFAULT '[]', "
+                "created_at TEXT NOT NULL DEFAULT '', "
+                "updated_at TEXT NOT NULL DEFAULT '')"
+            )
+            self.db.execute("CREATE INDEX IF NOT EXISTS idx_email_camp_owner ON email_campaigns (owner_user, created_at)")
         if self.pg and getattr(self.pg, "connected", False):
             self.hydrate_from_postgres()
 
@@ -526,6 +558,7 @@ class Store:
         pg_bl = self.pg.fetch_blacklist()
         pg_settings = self.pg.fetch_settings()
         pg_ai_usage = self.pg.fetch_ai_usage()
+        pg_email_dispatches = self.pg.fetch_email_dispatches()
 
         leads_by_job = {}
         for l in pg_leads:
@@ -632,6 +665,17 @@ class Store:
                     (u["id"], u["owner_user"], u["action"], u["model"], int(u["prompt_tokens"] or 0),
                      int(u["completion_tokens"] or 0), int(u["total_tokens"] or 0),
                      float(u["cost_usd"] or 0.0), u["created_at"] or utc_now()),
+                )
+            for ed in pg_email_dispatches:
+                self.db.execute(
+                    "INSERT INTO email_dispatches "
+                    "(owner_user, email, phone_digits, job_id, lead_title, subject, html_body, resend_id, sent_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                    "ON CONFLICT(owner_user, email) DO UPDATE SET "
+                    "phone_digits=excluded.phone_digits, job_id=excluded.job_id, lead_title=excluded.lead_title, "
+                    "subject=excluded.subject, html_body=excluded.html_body, resend_id=excluded.resend_id, sent_at=excluded.sent_at",
+                    (ed["owner_user"], ed["email"], ed["phone_digits"], ed["job_id"], ed["lead_title"],
+                     ed["subject"], ed["html_body"], ed["resend_id"], ed["sent_at"] or utc_now()),
                 )
             for j in pg_jobs:
                 j_leads = leads_by_job.get(j["id"], [])
@@ -1025,6 +1069,225 @@ class Store:
         if self.pg:
             self.pg.delete_whatsapp_dispatch(owner, phone_digits)
         return cur.rowcount > 0
+
+    # ── E-mails (Resend): limite diário definido pelo Admin + histórico + campanhas ──
+    DEFAULT_EMAIL_DAILY_LIMIT = 50
+
+    def get_email_daily_limit(self):
+        raw = self.get_setting("email_daily_limit", "")
+        try:
+            v = int(raw)
+            if v >= 1:
+                return min(v, 5000)
+        except (ValueError, TypeError):
+            pass
+        return self.DEFAULT_EMAIL_DAILY_LIMIT
+
+    def set_email_daily_limit(self, limit):
+        v = max(1, min(5000, int(limit)))
+        self.set_setting("email_daily_limit", str(v))
+        return v
+
+    def count_email_sent_today(self, owner_user=""):
+        owner = (owner_user or "").strip().lower()
+        today_prefix = utc_now()[:10]
+        with self.lock:
+            if owner:
+                r = self.db.execute(
+                    "SELECT COUNT(*) FROM email_dispatches "
+                    "WHERE owner_user = ? COLLATE NOCASE AND sent_at LIKE ?",
+                    (owner, f"{today_prefix}%"),
+                ).fetchone()
+            else:
+                r = self.db.execute(
+                    "SELECT COUNT(*) FROM email_dispatches WHERE sent_at LIKE ?",
+                    (f"{today_prefix}%",),
+                ).fetchone()
+        return int(r[0] or 0) if r else 0
+
+    def list_email_sent(self, owner_user=""):
+        owner = (owner_user or "").strip().lower()
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT email, phone_digits, job_id, lead_title, subject, resend_id, sent_at "
+                "FROM email_dispatches WHERE owner_user = ? COLLATE NOCASE ORDER BY id DESC",
+                (owner,),
+            ).fetchall()
+        return [
+            {
+                "email": r[0],
+                "phone_digits": r[1] or "",
+                "job_id": r[2] or "",
+                "lead_title": r[3] or "",
+                "subject": r[4] or "",
+                "resend_id": r[5] or "",
+                "sent_at": r[6] or "",
+            }
+            for r in rows
+        ]
+
+    def is_email_sent(self, owner_user, email):
+        owner = (owner_user or "").strip().lower()
+        clean = (email or "").strip().lower()
+        if not clean:
+            return None
+        with self.lock:
+            r = self.db.execute(
+                "SELECT email, phone_digits, job_id, lead_title, subject, sent_at FROM email_dispatches "
+                "WHERE owner_user = ? COLLATE NOCASE AND email = ? COLLATE NOCASE",
+                (owner, clean),
+            ).fetchone()
+        return {
+            "email": r[0], "phone_digits": r[1], "job_id": r[2],
+            "lead_title": r[3], "subject": r[4], "sent_at": r[5],
+        } if r else None
+
+    def mark_email_sent(
+        self,
+        owner_user,
+        email,
+        phone_digits="",
+        job_id="",
+        lead_title="",
+        subject="",
+        html_body="",
+        resend_id="",
+    ):
+        owner = (owner_user or "").strip().lower()
+        clean = (email or "").strip().lower()[:240]
+        if not clean:
+            return None
+        now = utc_now()
+        clean_phone = re.sub(r"\D", "", str(phone_digits or ""))[:32]
+        with self.lock, self.db:
+            self.db.execute(
+                "INSERT INTO email_dispatches "
+                "(owner_user, email, phone_digits, job_id, lead_title, subject, html_body, resend_id, sent_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(owner_user, email) DO UPDATE SET "
+                "phone_digits=CASE WHEN excluded.phone_digits!='' THEN excluded.phone_digits ELSE email_dispatches.phone_digits END, "
+                "job_id=excluded.job_id, lead_title=excluded.lead_title, subject=excluded.subject, "
+                "html_body=excluded.html_body, resend_id=excluded.resend_id, sent_at=excluded.sent_at",
+                (owner, clean, clean_phone, job_id or "", (lead_title or "")[:240],
+                 (subject or "")[:240], (html_body or "")[:50000], (resend_id or "")[:120], now),
+            )
+        if self.pg:
+            self.pg.sync_email_dispatch(
+                owner, clean, phone_digits=clean_phone, job_id=job_id or "",
+                lead_title=lead_title or "", subject=subject or "",
+                html_body=html_body or "", resend_id=resend_id or "",
+            )
+        return {
+            "email": clean, "phone_digits": clean_phone, "job_id": job_id or "",
+            "lead_title": lead_title or "", "subject": subject or "",
+            "resend_id": resend_id or "", "sent_at": now,
+        }
+
+    def unmark_email_sent(self, owner_user, email):
+        owner = (owner_user or "").strip().lower()
+        clean = (email or "").strip().lower()
+        if not clean:
+            return False
+        with self.lock, self.db:
+            cur = self.db.execute(
+                "DELETE FROM email_dispatches WHERE owner_user = ? COLLATE NOCASE AND email = ? COLLATE NOCASE",
+                (owner, clean),
+            )
+        if self.pg:
+            self.pg.delete_email_dispatch(owner, clean)
+        return cur.rowcount > 0
+
+    def create_email_campaign(self, owner_user, name, config, targets):
+        owner = (owner_user or "").strip().lower()
+        cid = str(uuid.uuid4())
+        now = utc_now()
+        clean_name = (name or "Campanha de E-mail").strip()[:160]
+        total = len(targets or [])
+        with self.lock, self.db:
+            self.db.execute(
+                "INSERT INTO email_campaigns "
+                "(id, owner_user, name, status, total, done, sent_ok, failed, status_text, config_json, targets_json, created_at, updated_at) "
+                "VALUES (?, ?, ?, 'running', ?, 0, 0, 0, 'Iniciando disparos de e-mail…', ?, ?, ?, ?)",
+                (cid, owner, clean_name, total,
+                 json.dumps(config or {}, ensure_ascii=False),
+                 json.dumps(targets or [], ensure_ascii=False), now, now),
+            )
+        return self.get_email_campaign(cid)
+
+    def get_email_campaign(self, cid):
+        with self.lock:
+            r = self.db.execute(
+                "SELECT id, owner_user, name, status, total, done, sent_ok, failed, status_text, config_json, created_at, updated_at "
+                "FROM email_campaigns WHERE id = ?",
+                (cid,),
+            ).fetchone()
+        if not r:
+            return None
+        try:
+            cfg = json.loads(r[9] or "{}")
+        except ValueError:
+            cfg = {}
+        return {
+            "id": r[0], "owner_user": r[1], "name": r[2], "status": r[3],
+            "total": int(r[4] or 0), "done": int(r[5] or 0),
+            "sent_ok": int(r[6] or 0), "failed": int(r[7] or 0),
+            "status_text": r[8] or "", "config": cfg,
+            "created_at": r[10] or "", "updated_at": r[11] or "",
+        }
+
+    def get_email_campaign_targets(self, cid):
+        with self.lock:
+            r = self.db.execute("SELECT targets_json FROM email_campaigns WHERE id = ?", (cid,)).fetchone()
+        if not r:
+            return []
+        try:
+            data = json.loads(r[0] or "[]")
+            return data if isinstance(data, list) else []
+        except ValueError:
+            return []
+
+    def list_email_campaigns(self, owner_user, limit=15):
+        owner = (owner_user or "").strip().lower()
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT id, owner_user, name, status, total, done, sent_ok, failed, status_text, created_at, updated_at "
+                "FROM email_campaigns WHERE owner_user = ? COLLATE NOCASE ORDER BY created_at DESC LIMIT ?",
+                (owner, int(limit)),
+            ).fetchall()
+        return [
+            {
+                "id": r[0], "owner_user": r[1], "name": r[2], "status": r[3],
+                "total": int(r[4] or 0), "done": int(r[5] or 0),
+                "sent_ok": int(r[6] or 0), "failed": int(r[7] or 0),
+                "status_text": r[8] or "", "created_at": r[9] or "", "updated_at": r[10] or "",
+            }
+            for r in rows
+        ]
+
+    def update_email_campaign(self, cid, **fields_up):
+        allowed = {"status", "done", "sent_ok", "failed", "status_text"}
+        sets = []
+        vals = []
+        for k, v in fields_up.items():
+            if k in allowed:
+                sets.append(f"{k} = ?")
+                vals.append(v)
+        if not sets:
+            return
+        sets.append("updated_at = ?")
+        vals.append(utc_now())
+        vals.append(cid)
+        with self.lock, self.db:
+            self.db.execute(f"UPDATE email_campaigns SET {', '.join(sets)} WHERE id = ?", vals)
+
+    def cancel_email_campaign(self, owner_user, cid):
+        owner = (owner_user or "").strip().lower()
+        with self.lock, self.db:
+            self.db.execute(
+                "UPDATE email_campaigns SET status = 'cancelled', status_text = 'Cancelada pelo usuário', updated_at = ? "
+                "WHERE id = ? AND owner_user = ? COLLATE NOCASE AND status = 'running'",
+                (utc_now(), cid, owner),
+            )
 
     def get_whatsapp_instance(self, owner_user):
         owner = (owner_user or "").strip().lower()

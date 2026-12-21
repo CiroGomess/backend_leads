@@ -288,6 +288,22 @@ PG_SCHEMA_STATEMENTS = [
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_ai_usage_owner ON ai_usage_logs (owner_user, criado_em)",
+    """
+    CREATE TABLE IF NOT EXISTS email_dispatches (
+        id BIGSERIAL PRIMARY KEY,
+        owner_user VARCHAR(60) NOT NULL DEFAULT '',
+        email VARCHAR(240) NOT NULL,
+        phone_digits VARCHAR(32) NOT NULL DEFAULT '',
+        job_id TEXT NOT NULL DEFAULT '',
+        lead_title VARCHAR(240) NOT NULL DEFAULT '',
+        subject VARCHAR(240) NOT NULL DEFAULT '',
+        html_body TEXT NOT NULL DEFAULT '',
+        resend_id VARCHAR(120) NOT NULL DEFAULT '',
+        enviado_em TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        UNIQUE (owner_user, email)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_email_dispatch_owner ON email_dispatches (owner_user)",
 ]
 
 
@@ -1212,6 +1228,104 @@ class PostgresSync:
                 conn.close()
         except Exception as e:
             self.log(f"aviso fetch_ai_usage PostgreSQL: {type(e).__name__}: {e}")
+            return []
+
+    # ── Histórico de envios de E-mail (Resend) ──
+    def sync_email_dispatch(
+        self,
+        owner_user: str,
+        email: str,
+        phone_digits: str = "",
+        job_id: str = "",
+        lead_title: str = "",
+        subject: str = "",
+        html_body: str = "",
+        resend_id: str = "",
+    ):
+        if not self.connected or not email:
+            return
+        try:
+            conn = self._connect()
+            try:
+                with conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            """
+                            INSERT INTO email_dispatches
+                                (owner_user, email, phone_digits, job_id, lead_title, subject, html_body, resend_id)
+                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                            ON CONFLICT (owner_user, email) DO UPDATE SET
+                                phone_digits = CASE WHEN EXCLUDED.phone_digits <> '' THEN EXCLUDED.phone_digits ELSE email_dispatches.phone_digits END,
+                                job_id = EXCLUDED.job_id,
+                                lead_title = EXCLUDED.lead_title,
+                                subject = EXCLUDED.subject,
+                                html_body = EXCLUDED.html_body,
+                                resend_id = EXCLUDED.resend_id,
+                                enviado_em = NOW()
+                            """,
+                            (
+                                (owner_user or "").lower(),
+                                email.lower()[:240],
+                                (phone_digits or "")[:32],
+                                job_id or "",
+                                (lead_title or "")[:240],
+                                (subject or "")[:240],
+                                (html_body or "")[:50000],
+                                (resend_id or "")[:120],
+                            ),
+                        )
+            finally:
+                conn.close()
+        except Exception as e:
+            self.log(f"aviso sync_email_dispatch PostgreSQL: {type(e).__name__}: {e}")
+
+    def delete_email_dispatch(self, owner_user: str, email: str):
+        if not self.connected or not email:
+            return
+        try:
+            conn = self._connect()
+            try:
+                with conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            "DELETE FROM email_dispatches WHERE LOWER(owner_user) = LOWER(%s) AND LOWER(email) = LOWER(%s)",
+                            (owner_user or "", email),
+                        )
+            finally:
+                conn.close()
+        except Exception:
+            pass
+
+    def fetch_email_dispatches(self) -> list[dict]:
+        if not self.connected:
+            return []
+        try:
+            conn = self._connect()
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT owner_user, email, phone_digits, job_id, lead_title, subject, html_body, resend_id, enviado_em "
+                        "FROM email_dispatches ORDER BY enviado_em DESC"
+                    )
+                    out = []
+                    for r in cur.fetchall():
+                        dt = r[8].isoformat(timespec="seconds") if hasattr(r[8], "isoformat") else str(r[8] or "")
+                        out.append({
+                            "owner_user": str(r[0] or ""),
+                            "email": str(r[1] or "").lower(),
+                            "phone_digits": str(r[2] or ""),
+                            "job_id": str(r[3] or ""),
+                            "lead_title": str(r[4] or ""),
+                            "subject": str(r[5] or ""),
+                            "html_body": str(r[6] or ""),
+                            "resend_id": str(r[7] or ""),
+                            "sent_at": dt,
+                        })
+                    return out
+            finally:
+                conn.close()
+        except Exception as e:
+            self.log(f"aviso fetch_email_dispatches PostgreSQL: {type(e).__name__}: {e}")
             return []
 
 
