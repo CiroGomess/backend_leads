@@ -856,7 +856,7 @@ async function renderAnalytics(force) {{
     const withAnySocial = rows.filter(r => socialsKeys.some(([k]) => (r[k] || '').trim())).length;
     const ratings = rows.map(r => parseFloat(String(r.review_rating || '').replace(',', '.'))).filter(v => !isNaN(v) && v > 0);
     const avgRating = ratings.length ? (ratings.reduce((a, b) => a + b, 0) / ratings.length).toFixed(2).replace('.', ',') : '—';
-    const totalReviews = rows.reduce((a, r) => a + (parseInt(String(r.review_count || '').replace(/\D+/g, ''), 10) || 0), 0);
+    const totalReviews = rows.reduce((a, r) => a + (parseInt(String(r.review_count || '').replace(/\\D+/g, ''), 10) || 0), 0);
     const wrap = document.createDocumentFragment();
     wrap.appendChild(makeKpiStrip([
       {{label: 'Total de lugares', val: n.toLocaleString('pt-BR'), sub: job.Name.slice(0, 28), accent: true}},
