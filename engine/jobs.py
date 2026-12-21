@@ -958,6 +958,19 @@ class Store:
         data = self.read_csv(jid)
         return list(csv.DictReader(io.StringIO(data.decode("utf-8", "replace")))) if data else []
 
+    DAILY_DISPATCH_LIMIT = 15
+
+    def count_whatsapp_sent_today(self, owner_user=""):
+        owner = (owner_user or "").strip().lower()
+        today_prefix = utc_now()[:10]
+        with self.lock:
+            r = self.db.execute(
+                "SELECT COUNT(*) FROM whatsapp_dispatches "
+                "WHERE owner_user = ? COLLATE NOCASE AND sent_at LIKE ?",
+                (owner, f"{today_prefix}%"),
+            ).fetchone()
+        return int(r[0] or 0) if r else 0
+
     def list_whatsapp_sent(self, owner_user=""):
         owner = (owner_user or "").strip().lower()
         with self.lock:

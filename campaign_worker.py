@@ -99,6 +99,14 @@ class CampaignRunner:
                     )
                     continue
 
+                if self.store.count_whatsapp_sent_today(owner) >= self.store.DAILY_DISPATCH_LIMIT:
+                    self.store.update_campaign(
+                        cid, status="done", done=idx, sent_ok=ok_cnt, failed=fail_cnt,
+                        batch_cur=bcur, batch_total=btotal,
+                        status_text=f"Limite diário de segurança atingido ({self.store.DAILY_DISPATCH_LIMIT}/dia · {ok_cnt} enviadas)",
+                    )
+                    return
+
                 if self.store.is_blacklisted(owner, digits):
                     self.store.update_campaign(
                         cid, done=idx + 1, sent_ok=ok_cnt, failed=fail_cnt,

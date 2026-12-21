@@ -1375,7 +1375,14 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/v1/whatsapp/sent":
             sess = self.current_session()
             owner = sess["username"] if sess else "local"
-            return self.reply(200, {"sent": self.server.store.list_whatsapp_sent(owner)})
+            sent_today = self.server.store.count_whatsapp_sent_today(owner)
+            limit = self.server.store.DAILY_DISPATCH_LIMIT
+            return self.reply(200, {
+                "sent": self.server.store.list_whatsapp_sent(owner),
+                "sent_today": sent_today,
+                "daily_limit": limit,
+                "remaining_today": max(0, limit - sent_today),
+            })
         if path == "/api/v1/whatsapp/chats":
             sess = self.current_session()
             owner = sess["username"] if sess else "local"
@@ -1901,6 +1908,15 @@ class Handler(BaseHTTPRequestHandler):
             raw_phone = str(body.get("phone") or "")
             phone_digits = evolution.normalize_whatsapp_number(raw_phone)
             force = bool(body.get("force"))
+            sent_today = self.server.store.count_whatsapp_sent_today(owner)
+            if sent_today >= self.server.store.DAILY_DISPATCH_LIMIT:
+                return self.reply(429, {
+                    "ok": False,
+                    "daily_limit_reached": True,
+                    "sent_today": sent_today,
+                    "daily_limit": self.server.store.DAILY_DISPATCH_LIMIT,
+                    "message": f"Limite diário de segurança atingido ({self.server.store.DAILY_DISPATCH_LIMIT} novos contatos por dia). Aguarde até amanhã para proteger sua conta WhatsApp.",
+                })
             if phone_digits:
                 bl = self.server.store.is_blacklisted(owner, phone_digits)
                 if bl:
@@ -1993,6 +2009,15 @@ class Handler(BaseHTTPRequestHandler):
             st = evolution.get_status(url, key, inst) if (url and key and inst) else {"conectado": False}
             if not st.get("conectado"):
                 return self.fail(400, "Conecte seu WhatsApp via QR Code antes de iniciar a campanha em segundo plano.")
+            sent_today = self.server.store.count_whatsapp_sent_today(owner)
+            remaining_today = max(0, self.server.store.DAILY_DISPATCH_LIMIT - sent_today)
+            if remaining_today <= 0:
+                return self.reply(429, {
+                    "ok": False,
+                    "daily_limit_reached": True,
+                    "message": f"Limite diário de segurança atingido ({self.server.store.DAILY_DISPATCH_LIMIT} novos contatos por dia). Aguarde até amanhã para proteger sua conta WhatsApp.",
+                })
+            capped_targets = body["targets"][:remaining_today]
             cur_env = read_env()
             or_key = cur_env.get("OPENROUTER_API_KEY", "").strip() or getattr(self.server, "openrouter_key", "")
             saved_model = self.server.store.get_setting("ai_model", "")
@@ -2001,7 +2026,7 @@ class Handler(BaseHTTPRequestHandler):
                 owner,
                 str(body.get("name") or "Campanha WhatsApp"),
                 body.get("config") if isinstance(body.get("config"), dict) else {},
-                body["targets"][:1000],
+                capped_targets,
             )
             self.server.campaign_runner.start_campaign(
                 camp["id"], url, key, inst,
