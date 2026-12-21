@@ -1457,6 +1457,15 @@ class Handler(BaseHTTPRequestHandler):
                 item["unread_count"] = max(item["unread_count"], int(c.get("unread_count") or 0))
 
             chat_list = sorted(merged.values(), key=lambda x: x["timestamp"], reverse=True)
+            tags_map = self.server.store.list_contact_tags(owner)
+            tags_by_ckey = {}
+            for tp, tlist in tags_map.items():
+                tags_by_ckey.setdefault(evolution.canonical_phone_key(tp), []).extend(tlist)
+            bl_keys = {evolution.canonical_phone_key(b["phone_digits"]) for b in self.server.store.list_blacklist(owner)}
+            for item in chat_list:
+                ck = evolution.canonical_phone_key(item["phone_digits"])
+                item["tags"] = sorted(set(tags_by_ckey.get(ck, [])))
+                item["blacklisted"] = ck in bl_keys
             if st.get("conectado"):
                 for item in chat_list[:15]:
                     if not item.get("avatar"):
@@ -1555,8 +1564,16 @@ class Handler(BaseHTTPRequestHandler):
                         deals.append(created)
                         existing_keys.add(evolution.canonical_phone_key(digits))
             now_ts = time.time()
+            tags_map = self.server.store.list_contact_tags(owner)
+            tags_by_ckey = {}
+            for tp, tlist in tags_map.items():
+                tags_by_ckey.setdefault(evolution.canonical_phone_key(tp), []).extend(tlist)
+            bl_keys = {evolution.canonical_phone_key(b["phone_digits"]) for b in self.server.store.list_blacklist(owner)}
             for d in deals:
                 d["phone_display"] = evolution.format_phone_br(d["phone_digits"])
+                ck = evolution.canonical_phone_key(d["phone_digits"])
+                d["tags"] = sorted(set(tags_by_ckey.get(ck, [])))
+                d["blacklisted"] = ck in bl_keys
                 hours_since = 0.0
                 try:
                     if d.get("last_contact_at"):
@@ -1567,6 +1584,37 @@ class Handler(BaseHTTPRequestHandler):
                 d["hours_since_contact"] = round(hours_since, 1)
                 d["needs_followup"] = d["stage"] == "abordado" and hours_since >= 24.0
             return self.reply(200, {"deals": deals})
+        if path == "/api/v1/crm/tasks":
+            sess = self.current_session()
+            owner = sess["username"] if sess else "local"
+            tasks = self.server.store.list_crm_tasks(owner)
+            today_str = jobs.datetime.now().strftime("%Y-%m-%d")
+            now_str = jobs.datetime.now().strftime("%Y-%m-%dT%H:%M")
+            due_today = 0
+            overdue = 0
+            for t in tasks:
+                t["phone_display"] = evolution.format_phone_br(t["phone_digits"]) if t.get("phone_digits") else ""
+                due = str(t.get("due_at") or "")
+                is_over = (not t["done"]) and bool(due) and due < now_str
+                is_tod = (not t["done"]) and due.startswith(today_str)
+                t["is_overdue"] = is_over
+                t["is_today"] = is_tod
+                if is_over:
+                    overdue += 1
+                elif is_tod:
+                    due_today += 1
+            return self.reply(200, {"tasks": tasks, "due_today": due_today, "overdue": overdue, "pending_alert": due_today + overdue})
+        if path == "/api/v1/crm/tags":
+            sess = self.current_session()
+            owner = sess["username"] if sess else "local"
+            return self.reply(200, {"tags": self.server.store.list_contact_tags(owner)})
+        if path == "/api/v1/whatsapp/blacklist":
+            sess = self.current_session()
+            owner = sess["username"] if sess else "local"
+            items = self.server.store.list_blacklist(owner)
+            for it in items:
+                it["phone_display"] = evolution.format_phone_br(it["phone_digits"])
+            return self.reply(200, {"items": items, "phones": [it["phone_digits"] for it in items]})
         if path == "/api/v1/quick-replies":
             sess = self.current_session()
             owner = sess["username"] if sess else "local"
@@ -1810,6 +1858,14 @@ class Handler(BaseHTTPRequestHandler):
             raw_phone = str(body.get("phone") or "")
             phone_digits = evolution.normalize_whatsapp_number(raw_phone)
             force = bool(body.get("force"))
+            if phone_digits:
+                bl = self.server.store.is_blacklisted(owner, phone_digits)
+                if bl:
+                    return self.reply(403, {
+                        "ok": False,
+                        "blacklisted": True,
+                        "message": f"Número bloqueado na Lista de Opt-out ({bl.get('reason') or 'Sem interesse'}). Remova da lista de bloqueio para enviar.",
+                    })
             if phone_digits and not force:
                 existing = self.server.store.is_whatsapp_sent(owner, phone_digits)
                 if existing:
@@ -1938,6 +1994,77 @@ class Handler(BaseHTTPRequestHandler):
                 touch_contact=bool(body.get("touch_contact")),
             )
             return self.reply(200, {"ok": True, "deal": deal})
+        if path == "/api/v1/crm/tasks":
+            body = self.body()
+            if body is _REPLIED:
+                return
+            if not isinstance(body, dict):
+                return self.fail(400, "Corpo JSON inválido.")
+            sess = self.current_session()
+            owner = sess["username"] if sess else "local"
+            digits = evolution.normalize_whatsapp_number(str(body.get("phone_digits") or body.get("phone") or ""))
+            try:
+                task = self.server.store.create_crm_task(
+                    owner,
+                    title=str(body.get("title") or ""),
+                    due_at=str(body.get("due_at") or ""),
+                    phone_digits=digits,
+                    lead_name=str(body.get("lead_name") or ""),
+                    notes=str(body.get("notes") or ""),
+                )
+            except ValueError as e:
+                return self.fail(422, str(e))
+            return self.reply(201, {"ok": True, "task": task})
+        if path == "/api/v1/crm/tasks/toggle":
+            body = self.body()
+            if body is _REPLIED:
+                return
+            if not isinstance(body, dict) or not body.get("id"):
+                return self.fail(422, "Informe id da tarefa.")
+            sess = self.current_session()
+            owner = sess["username"] if sess else "local"
+            updated = self.server.store.toggle_crm_task(owner, str(body["id"]), bool(body.get("done")))
+            if not updated:
+                return self.fail(404, "Tarefa não encontrada.")
+            return self.reply(200, {"ok": True, "task": updated})
+        if path == "/api/v1/crm/tags":
+            body = self.body()
+            if body is _REPLIED:
+                return
+            if not isinstance(body, dict):
+                return self.fail(400, "Corpo JSON inválido.")
+            sess = self.current_session()
+            owner = sess["username"] if sess else "local"
+            digits = evolution.normalize_whatsapp_number(str(body.get("phone_digits") or body.get("phone") or ""))
+            tag = str(body.get("tag") or "").strip()
+            action = str(body.get("action") or "add").strip().lower()
+            if not digits or not tag:
+                return self.fail(422, "Informe phone e tag.")
+            if action == "remove":
+                tags = self.server.store.remove_contact_tag(owner, digits, tag)
+            else:
+                tags = self.server.store.add_contact_tag(owner, digits, tag)
+            return self.reply(200, {"ok": True, "phone_digits": digits, "tags": tags})
+        if path == "/api/v1/whatsapp/blacklist":
+            body = self.body()
+            if body is _REPLIED:
+                return
+            if not isinstance(body, dict):
+                return self.fail(400, "Corpo JSON inválido.")
+            sess = self.current_session()
+            owner = sess["username"] if sess else "local"
+            digits = evolution.normalize_whatsapp_number(str(body.get("phone_digits") or body.get("phone") or ""))
+            if not digits:
+                return self.fail(422, "Telefone inválido.")
+            cname = str(body.get("contact_name") or "").strip()
+            reason = str(body.get("reason") or "Opt-out / Sem interesse").strip()
+            item = self.server.store.add_blacklist(owner, digits, contact_name=cname, reason=reason)
+            # Marca automaticamente como "perdido" no CRM se existir
+            try:
+                self.server.store.upsert_crm_deal(owner, digits, company_name=cname, stage="perdido")
+            except Exception:
+                pass
+            return self.reply(201, {"ok": True, "item": item})
         if path == "/api/v1/quick-replies":
             body = self.body()
             if body is _REPLIED:
@@ -2085,6 +2212,23 @@ class Handler(BaseHTTPRequestHandler):
             if not phone_digits:
                 return self.fail(400, "Informe o telefone do deal.")
             self.server.store.delete_crm_deal(owner, phone_digits)
+            return self.reply(200, {"ok": True})
+        if path == "/api/v1/crm/tasks":
+            sess = self.current_session()
+            owner = sess["username"] if sess else "local"
+            tid = (urllib.parse.parse_qs(query).get("id") or [""])[0]
+            if not tid:
+                return self.fail(400, "Informe o id da tarefa.")
+            self.server.store.delete_crm_task(owner, tid)
+            return self.reply(200, {"ok": True})
+        if path == "/api/v1/whatsapp/blacklist":
+            sess = self.current_session()
+            owner = sess["username"] if sess else "local"
+            raw_phone = (urllib.parse.parse_qs(query).get("phone") or [""])[0]
+            phone_digits = evolution.normalize_whatsapp_number(raw_phone)
+            if not phone_digits:
+                return self.fail(400, "Informe o telefone para desbloquear.")
+            self.server.store.remove_blacklist(owner, phone_digits)
             return self.reply(200, {"ok": True})
         if path == "/api/v1/quick-replies":
             sess = self.current_session()

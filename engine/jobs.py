@@ -426,6 +426,40 @@ class Store:
                 "updated_at TEXT NOT NULL DEFAULT '')"
             )
             self.db.execute("CREATE INDEX IF NOT EXISTS idx_camp_owner ON whatsapp_campaigns (owner_user)")
+            self.db.execute(
+                "CREATE TABLE IF NOT EXISTS crm_tasks ("
+                "id TEXT PRIMARY KEY, "
+                "owner_user TEXT NOT NULL DEFAULT '', "
+                "phone_digits TEXT NOT NULL DEFAULT '', "
+                "lead_name TEXT NOT NULL DEFAULT '', "
+                "title TEXT NOT NULL DEFAULT '', "
+                "due_at TEXT NOT NULL DEFAULT '', "
+                "done INTEGER NOT NULL DEFAULT 0, "
+                "notes TEXT NOT NULL DEFAULT '', "
+                "created_at TEXT NOT NULL DEFAULT '')"
+            )
+            self.db.execute("CREATE INDEX IF NOT EXISTS idx_tasks_owner ON crm_tasks (owner_user, done, due_at)")
+            self.db.execute(
+                "CREATE TABLE IF NOT EXISTS contact_tags ("
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                "owner_user TEXT NOT NULL DEFAULT '', "
+                "phone_digits TEXT NOT NULL, "
+                "tag TEXT NOT NULL, "
+                "created_at TEXT NOT NULL DEFAULT '', "
+                "UNIQUE(owner_user, phone_digits, tag))"
+            )
+            self.db.execute("CREATE INDEX IF NOT EXISTS idx_tags_owner ON contact_tags (owner_user, phone_digits)")
+            self.db.execute(
+                "CREATE TABLE IF NOT EXISTS whatsapp_blacklist ("
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                "owner_user TEXT NOT NULL DEFAULT '', "
+                "phone_digits TEXT NOT NULL, "
+                "contact_name TEXT NOT NULL DEFAULT '', "
+                "reason TEXT NOT NULL DEFAULT '', "
+                "blocked_at TEXT NOT NULL DEFAULT '', "
+                "UNIQUE(owner_user, phone_digits))"
+            )
+            self.db.execute("CREATE INDEX IF NOT EXISTS idx_bl_owner ON whatsapp_blacklist (owner_user)")
         if self.pg and getattr(self.pg, "connected", False):
             self.hydrate_from_postgres()
 
@@ -468,6 +502,9 @@ class Store:
         pg_messages = self.pg.fetch_whatsapp_messages()
         pg_deals = self.pg.fetch_crm_deals()
         pg_qrs = self.pg.fetch_quick_replies()
+        pg_tasks = self.pg.fetch_crm_tasks()
+        pg_tags = self.pg.fetch_contact_tags()
+        pg_bl = self.pg.fetch_blacklist()
 
         leads_by_job = {}
         for l in pg_leads:
@@ -537,6 +574,28 @@ class Store:
                     "INSERT INTO quick_replies (id, owner_user, shortcut, title, content) VALUES (?, ?, ?, ?, ?) "
                     "ON CONFLICT(owner_user, shortcut) DO UPDATE SET title=excluded.title, content=excluded.content",
                     (qr["id"], qr["owner_user"], qr["shortcut"], qr["title"], qr["content"]),
+                )
+            for tk in pg_tasks:
+                self.db.execute(
+                    "INSERT INTO crm_tasks (id, owner_user, phone_digits, lead_name, title, due_at, done, notes, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                    "ON CONFLICT(id) DO UPDATE SET phone_digits=excluded.phone_digits, lead_name=excluded.lead_name, "
+                    "title=excluded.title, due_at=excluded.due_at, done=excluded.done, notes=excluded.notes",
+                    (tk["id"], tk["owner_user"], tk["phone_digits"], tk["lead_name"], tk["title"],
+                     tk["due_at"], 1 if tk["done"] else 0, tk["notes"], tk["created_at"] or utc_now()),
+                )
+            for tg in pg_tags:
+                self.db.execute(
+                    "INSERT OR IGNORE INTO contact_tags (owner_user, phone_digits, tag, created_at) VALUES (?, ?, ?, ?)",
+                    (tg["owner_user"], tg["phone_digits"], tg["tag"], utc_now()),
+                )
+            for bl in pg_bl:
+                self.db.execute(
+                    "INSERT INTO whatsapp_blacklist (owner_user, phone_digits, contact_name, reason, blocked_at) "
+                    "VALUES (?, ?, ?, ?, ?) "
+                    "ON CONFLICT(owner_user, phone_digits) DO UPDATE SET "
+                    "contact_name=excluded.contact_name, reason=excluded.reason, blocked_at=excluded.blocked_at",
+                    (bl["owner_user"], bl["phone_digits"], bl["contact_name"], bl["reason"], bl["blocked_at"] or utc_now()),
                 )
             for j in pg_jobs:
                 j_leads = leads_by_job.get(j["id"], [])
@@ -1262,6 +1321,203 @@ class Store:
                 (utc_now(), cid, owner),
             )
         return cur.rowcount > 0
+
+    # ── Tarefas / Lembretes por Lead ──
+    def list_crm_tasks(self, owner_user):
+        owner = (owner_user or "").strip().lower()
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT id, phone_digits, lead_name, title, due_at, done, notes, created_at "
+                "FROM crm_tasks WHERE owner_user = ? COLLATE NOCASE ORDER BY done ASC, due_at ASC",
+                (owner,),
+            ).fetchall()
+        return [
+            {
+                "id": r[0], "phone_digits": r[1], "lead_name": r[2], "title": r[3],
+                "due_at": r[4], "done": bool(r[5]), "notes": r[6], "created_at": r[7],
+            }
+            for r in rows
+        ]
+
+    def create_crm_task(self, owner_user, title, due_at, phone_digits="", lead_name="", notes=""):
+        owner = (owner_user or "").strip().lower()
+        clean_title = str(title or "").strip()[:240]
+        clean_due = str(due_at or "").strip()[:40]
+        if not clean_title or not clean_due:
+            raise ValueError("Informe o título e a data/hora do lembrete.")
+        tid = str(uuid.uuid4())
+        now = utc_now()
+        clean_phone = re.sub(r"\D", "", str(phone_digits or ""))[:32]
+        clean_lead = str(lead_name or "").strip()[:240]
+        clean_notes = str(notes or "").strip()[:2000]
+        with self.lock, self.db:
+            self.db.execute(
+                "INSERT INTO crm_tasks (id, owner_user, phone_digits, lead_name, title, due_at, done, notes, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)",
+                (tid, owner, clean_phone, clean_lead, clean_title, clean_due, clean_notes, now),
+            )
+        rec = {
+            "id": tid, "owner_user": owner, "phone_digits": clean_phone, "lead_name": clean_lead,
+            "title": clean_title, "due_at": clean_due, "done": False, "notes": clean_notes, "created_at": now,
+        }
+        if self.pg:
+            self.pg.sync_crm_task(rec)
+        return rec
+
+    def toggle_crm_task(self, owner_user, tid, done: bool):
+        owner = (owner_user or "").strip().lower()
+        with self.lock, self.db:
+            r = self.db.execute(
+                "SELECT id, phone_digits, lead_name, title, due_at, notes, created_at "
+                "FROM crm_tasks WHERE id = ? AND owner_user = ? COLLATE NOCASE",
+                (tid, owner),
+            ).fetchone()
+            if not r:
+                return None
+            self.db.execute("UPDATE crm_tasks SET done = ? WHERE id = ?", (1 if done else 0, tid))
+        rec = {
+            "id": r[0], "owner_user": owner, "phone_digits": r[1], "lead_name": r[2],
+            "title": r[3], "due_at": r[4], "done": bool(done), "notes": r[5], "created_at": r[6],
+        }
+        if self.pg:
+            self.pg.sync_crm_task(rec)
+        return rec
+
+    def delete_crm_task(self, owner_user, tid):
+        owner = (owner_user or "").strip().lower()
+        with self.lock, self.db:
+            cur = self.db.execute(
+                "DELETE FROM crm_tasks WHERE id = ? AND owner_user = ? COLLATE NOCASE",
+                (tid, owner),
+            )
+        if self.pg:
+            self.pg.delete_crm_task(owner, tid)
+        return cur.rowcount > 0
+
+    # ── Etiquetas / Tags coloridas ──
+    def list_contact_tags(self, owner_user):
+        owner = (owner_user or "").strip().lower()
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT phone_digits, tag FROM contact_tags WHERE owner_user = ? COLLATE NOCASE ORDER BY id ASC",
+                (owner,),
+            ).fetchall()
+        out = {}
+        for phone, tag in rows:
+            out.setdefault(phone, []).append(tag)
+        return out
+
+    def add_contact_tag(self, owner_user, phone_digits, tag):
+        owner = (owner_user or "").strip().lower()
+        clean_tag = re.sub(r"[^a-z0-9_-]+", "_", str(tag or "").strip().lower())[:48]
+        if not phone_digits or not clean_tag:
+            return []
+        with self.lock, self.db:
+            self.db.execute(
+                "INSERT OR IGNORE INTO contact_tags (owner_user, phone_digits, tag, created_at) VALUES (?, ?, ?, ?)",
+                (owner, phone_digits, clean_tag, utc_now()),
+            )
+            rows = self.db.execute(
+                "SELECT tag FROM contact_tags WHERE owner_user = ? COLLATE NOCASE AND phone_digits = ?",
+                (owner, phone_digits),
+            ).fetchall()
+        if self.pg:
+            self.pg.sync_contact_tag(owner, phone_digits, clean_tag)
+        return [r[0] for r in rows]
+
+    def remove_contact_tag(self, owner_user, phone_digits, tag):
+        owner = (owner_user or "").strip().lower()
+        clean_tag = re.sub(r"[^a-z0-9_-]+", "_", str(tag or "").strip().lower())[:48]
+        with self.lock, self.db:
+            self.db.execute(
+                "DELETE FROM contact_tags WHERE owner_user = ? COLLATE NOCASE AND phone_digits = ? AND tag = ?",
+                (owner, phone_digits, clean_tag),
+            )
+            rows = self.db.execute(
+                "SELECT tag FROM contact_tags WHERE owner_user = ? COLLATE NOCASE AND phone_digits = ?",
+                (owner, phone_digits),
+            ).fetchall()
+        if self.pg:
+            self.pg.delete_contact_tag(owner, phone_digits, clean_tag)
+        return [r[0] for r in rows]
+
+    # ── Lista de Bloqueio (Opt-out / Blacklist) ──
+    @staticmethod
+    def _canonical_br_key(phone_digits):
+        d = re.sub(r"\D", "", str(phone_digits or ""))
+        if d.startswith("55") and len(d) == 13 and d[4] == "9":
+            return d[:4] + d[5:]
+        return d
+
+    def list_blacklist(self, owner_user):
+        owner = (owner_user or "").strip().lower()
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT phone_digits, contact_name, reason, blocked_at FROM whatsapp_blacklist "
+                "WHERE owner_user = ? COLLATE NOCASE ORDER BY blocked_at DESC",
+                (owner,),
+            ).fetchall()
+        return [
+            {"phone_digits": r[0], "contact_name": r[1], "reason": r[2], "blocked_at": r[3]}
+            for r in rows
+        ]
+
+    def is_blacklisted(self, owner_user, phone_digits):
+        owner = (owner_user or "").strip().lower()
+        target_key = self._canonical_br_key(phone_digits)
+        if not target_key:
+            return None
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT phone_digits, contact_name, reason, blocked_at FROM whatsapp_blacklist "
+                "WHERE owner_user = ? COLLATE NOCASE",
+                (owner,),
+            ).fetchall()
+        for r in rows:
+            if self._canonical_br_key(r[0]) == target_key:
+                return {"phone_digits": r[0], "contact_name": r[1], "reason": r[2], "blocked_at": r[3]}
+        return None
+
+    def add_blacklist(self, owner_user, phone_digits, contact_name="", reason=""):
+        owner = (owner_user or "").strip().lower()
+        if not phone_digits:
+            raise ValueError("Telefone inválido.")
+        now = utc_now()
+        clean_name = str(contact_name or "").strip()[:240]
+        clean_reason = str(reason or "Opt-out / Sem interesse").strip()[:240]
+        with self.lock, self.db:
+            self.db.execute(
+                "INSERT INTO whatsapp_blacklist (owner_user, phone_digits, contact_name, reason, blocked_at) "
+                "VALUES (?, ?, ?, ?, ?) "
+                "ON CONFLICT(owner_user, phone_digits) DO UPDATE SET "
+                "contact_name=CASE WHEN excluded.contact_name!='' THEN excluded.contact_name ELSE whatsapp_blacklist.contact_name END, "
+                "reason=excluded.reason, blocked_at=excluded.blocked_at",
+                (owner, phone_digits, clean_name, clean_reason, now),
+            )
+        if self.pg:
+            self.pg.sync_blacklist(owner, phone_digits, clean_name, clean_reason)
+        return {"phone_digits": phone_digits, "contact_name": clean_name, "reason": clean_reason, "blocked_at": now}
+
+    def remove_blacklist(self, owner_user, phone_digits):
+        owner = (owner_user or "").strip().lower()
+        target_key = self._canonical_br_key(phone_digits)
+        removed = []
+        with self.lock, self.db:
+            rows = self.db.execute(
+                "SELECT phone_digits FROM whatsapp_blacklist WHERE owner_user = ? COLLATE NOCASE",
+                (owner,),
+            ).fetchall()
+            for (pd,) in rows:
+                if self._canonical_br_key(pd) == target_key:
+                    self.db.execute(
+                        "DELETE FROM whatsapp_blacklist WHERE owner_user = ? COLLATE NOCASE AND phone_digits = ?",
+                        (owner, pd),
+                    )
+                    removed.append(pd)
+        if self.pg:
+            for pd in removed:
+                self.pg.delete_blacklist(owner, pd)
+        return len(removed) > 0
 
 
 def public(job):

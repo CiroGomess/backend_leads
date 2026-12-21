@@ -230,6 +230,43 @@ PG_SCHEMA_STATEMENTS = [
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_quick_replies_owner ON quick_replies (owner_user)",
+    """
+    CREATE TABLE IF NOT EXISTS crm_tasks (
+        id TEXT PRIMARY KEY,
+        owner_user VARCHAR(60) NOT NULL DEFAULT '',
+        phone_digits VARCHAR(32) NOT NULL DEFAULT '',
+        lead_name VARCHAR(240) NOT NULL DEFAULT '',
+        title VARCHAR(240) NOT NULL DEFAULT '',
+        due_at VARCHAR(40) NOT NULL DEFAULT '',
+        done BOOLEAN NOT NULL DEFAULT FALSE,
+        notes TEXT NOT NULL DEFAULT '',
+        criado_em TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_crm_tasks_owner ON crm_tasks (owner_user, done, due_at)",
+    """
+    CREATE TABLE IF NOT EXISTS contact_tags (
+        id BIGSERIAL PRIMARY KEY,
+        owner_user VARCHAR(60) NOT NULL DEFAULT '',
+        phone_digits VARCHAR(32) NOT NULL,
+        tag VARCHAR(48) NOT NULL,
+        criado_em TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        UNIQUE (owner_user, phone_digits, tag)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_contact_tags_owner ON contact_tags (owner_user, phone_digits)",
+    """
+    CREATE TABLE IF NOT EXISTS whatsapp_blacklist (
+        id BIGSERIAL PRIMARY KEY,
+        owner_user VARCHAR(60) NOT NULL DEFAULT '',
+        phone_digits VARCHAR(32) NOT NULL,
+        contact_name VARCHAR(240) NOT NULL DEFAULT '',
+        reason VARCHAR(240) NOT NULL DEFAULT '',
+        blocked_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        UNIQUE (owner_user, phone_digits)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_wa_blacklist_owner ON whatsapp_blacklist (owner_user)",
 ]
 
 
@@ -876,6 +913,194 @@ class PostgresSync:
                 conn.close()
         except Exception as e:
             self.log(f"aviso fetch_quick_replies PostgreSQL: {type(e).__name__}: {e}")
+            return []
+
+    # ── Tarefas / Lembretes do CRM ──
+    def sync_crm_task(self, t: dict):
+        if not self.connected or not t.get("id"):
+            return
+        try:
+            conn = self._connect()
+            try:
+                with conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            """
+                            INSERT INTO crm_tasks (id, owner_user, phone_digits, lead_name, title, due_at, done, notes)
+                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                            ON CONFLICT (id) DO UPDATE SET
+                                phone_digits = EXCLUDED.phone_digits,
+                                lead_name = EXCLUDED.lead_name,
+                                title = EXCLUDED.title,
+                                due_at = EXCLUDED.due_at,
+                                done = EXCLUDED.done,
+                                notes = EXCLUDED.notes
+                            """,
+                            (t["id"], (t.get("owner_user") or "").lower(), (t.get("phone_digits") or "")[:32],
+                             (t.get("lead_name") or "")[:240], (t.get("title") or "")[:240],
+                             (t.get("due_at") or "")[:40], bool(t.get("done")), (t.get("notes") or "")[:2000]),
+                        )
+            finally:
+                conn.close()
+        except Exception:
+            pass
+
+    def delete_crm_task(self, owner_user: str, tid: str):
+        if not self.connected or not tid:
+            return
+        try:
+            conn = self._connect()
+            try:
+                with conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            "DELETE FROM crm_tasks WHERE LOWER(owner_user) = LOWER(%s) AND id = %s",
+                            (owner_user or "", tid),
+                        )
+            finally:
+                conn.close()
+        except Exception:
+            pass
+
+    def fetch_crm_tasks(self) -> list[dict]:
+        if not self.connected:
+            return []
+        try:
+            conn = self._connect()
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT id, owner_user, phone_digits, lead_name, title, due_at, done, notes, criado_em "
+                        "FROM crm_tasks ORDER BY due_at ASC"
+                    )
+                    out = []
+                    for r in cur.fetchall():
+                        cr = r[8].isoformat(timespec="seconds") if hasattr(r[8], "isoformat") else str(r[8] or "")
+                        out.append({
+                            "id": str(r[0]), "owner_user": str(r[1] or ""), "phone_digits": str(r[2] or ""),
+                            "lead_name": str(r[3] or ""), "title": str(r[4] or ""), "due_at": str(r[5] or ""),
+                            "done": bool(r[6]), "notes": str(r[7] or ""), "created_at": cr,
+                        })
+                    return out
+            finally:
+                conn.close()
+        except Exception as e:
+            self.log(f"aviso fetch_crm_tasks PostgreSQL: {type(e).__name__}: {e}")
+            return []
+
+    # ── Etiquetas / Tags de Contatos ──
+    def sync_contact_tag(self, owner_user: str, phone_digits: str, tag: str):
+        if not self.connected or not phone_digits or not tag:
+            return
+        try:
+            conn = self._connect()
+            try:
+                with conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            "INSERT INTO contact_tags (owner_user, phone_digits, tag) VALUES (%s, %s, %s) "
+                            "ON CONFLICT (owner_user, phone_digits, tag) DO NOTHING",
+                            ((owner_user or "").lower(), phone_digits[:32], tag[:48]),
+                        )
+            finally:
+                conn.close()
+        except Exception:
+            pass
+
+    def delete_contact_tag(self, owner_user: str, phone_digits: str, tag: str):
+        if not self.connected or not phone_digits or not tag:
+            return
+        try:
+            conn = self._connect()
+            try:
+                with conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            "DELETE FROM contact_tags WHERE LOWER(owner_user) = LOWER(%s) AND phone_digits = %s AND tag = %s",
+                            (owner_user or "", phone_digits[:32], tag[:48]),
+                        )
+            finally:
+                conn.close()
+        except Exception:
+            pass
+
+    def fetch_contact_tags(self) -> list[dict]:
+        if not self.connected:
+            return []
+        try:
+            conn = self._connect()
+            try:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT owner_user, phone_digits, tag FROM contact_tags")
+                    return [{"owner_user": str(r[0] or ""), "phone_digits": str(r[1] or ""), "tag": str(r[2] or "")} for r in cur.fetchall()]
+            finally:
+                conn.close()
+        except Exception as e:
+            self.log(f"aviso fetch_contact_tags PostgreSQL: {type(e).__name__}: {e}")
+            return []
+
+    # ── Lista de Bloqueio (Opt-out / Blacklist) ──
+    def sync_blacklist(self, owner_user: str, phone_digits: str, contact_name: str, reason: str):
+        if not self.connected or not phone_digits:
+            return
+        try:
+            conn = self._connect()
+            try:
+                with conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            """
+                            INSERT INTO whatsapp_blacklist (owner_user, phone_digits, contact_name, reason, blocked_at)
+                            VALUES (%s, %s, %s, %s, NOW())
+                            ON CONFLICT (owner_user, phone_digits) DO UPDATE SET
+                                contact_name = COALESCE(NULLIF(EXCLUDED.contact_name, ''), whatsapp_blacklist.contact_name),
+                                reason = EXCLUDED.reason,
+                                blocked_at = NOW()
+                            """,
+                            ((owner_user or "").lower(), phone_digits[:32], (contact_name or "")[:240], (reason or "")[:240]),
+                        )
+            finally:
+                conn.close()
+        except Exception:
+            pass
+
+    def delete_blacklist(self, owner_user: str, phone_digits: str):
+        if not self.connected or not phone_digits:
+            return
+        try:
+            conn = self._connect()
+            try:
+                with conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            "DELETE FROM whatsapp_blacklist WHERE LOWER(owner_user) = LOWER(%s) AND phone_digits = %s",
+                            (owner_user or "", phone_digits[:32]),
+                        )
+            finally:
+                conn.close()
+        except Exception:
+            pass
+
+    def fetch_blacklist(self) -> list[dict]:
+        if not self.connected:
+            return []
+        try:
+            conn = self._connect()
+            try:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT owner_user, phone_digits, contact_name, reason, blocked_at FROM whatsapp_blacklist ORDER BY blocked_at DESC")
+                    out = []
+                    for r in cur.fetchall():
+                        dt = r[4].isoformat(timespec="seconds") if hasattr(r[4], "isoformat") else str(r[4] or "")
+                        out.append({
+                            "owner_user": str(r[0] or ""), "phone_digits": str(r[1] or ""),
+                            "contact_name": str(r[2] or ""), "reason": str(r[3] or ""), "blocked_at": dt,
+                        })
+                    return out
+            finally:
+                conn.close()
+        except Exception as e:
+            self.log(f"aviso fetch_blacklist PostgreSQL: {type(e).__name__}: {e}")
             return []
 
 

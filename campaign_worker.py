@@ -99,6 +99,14 @@ class CampaignRunner:
                     )
                     continue
 
+                if self.store.is_blacklisted(owner, digits):
+                    self.store.update_campaign(
+                        cid, done=idx + 1, sent_ok=ok_cnt, failed=fail_cnt,
+                        batch_cur=bcur, batch_total=btotal,
+                        status_text=f"Pulado (bloqueado opt-out): {title}",
+                    )
+                    continue
+
                 if self.store.is_whatsapp_sent(owner, digits):
                     self.store.update_campaign(
                         cid, done=idx + 1, sent_ok=ok_cnt, failed=fail_cnt,
