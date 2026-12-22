@@ -12,7 +12,7 @@ import urllib.error
 import urllib.request
 
 RESEND_EMAILS_URL = "https://api.resend.com/emails"
-DEFAULT_FROM_EMAIL = "Maps Leads <onboarding@resend.dev>"
+DEFAULT_FROM_EMAIL = "Prospex AI <onboarding@resend.dev>"
 EMAIL_VALID_RE = re.compile(r"^[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}$")
 
 
