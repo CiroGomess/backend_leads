@@ -15,6 +15,27 @@ import concurrent.futures, csv, html, http.client, io, ipaddress, json, math, os
 import shutil, sqlite3, tempfile, threading, time, urllib.parse, urllib.request, uuid
 from datetime import datetime, timedelta, timezone
 
+BR_TZ = timezone(timedelta(hours=-3))
+
+
+def br_today_str() -> str:
+    """Data atual no fuso horário de Brasília (America/Sao_Paulo, UTC-3)."""
+    return datetime.now(BR_TZ).strftime("%Y-%m-%d")
+
+
+def iso_to_br_date(iso_str: str) -> str:
+    """Converte um timestamp ISO (UTC ou com offset) para a data YYYY-MM-DD em Brasília (UTC-3)."""
+    raw = (iso_str or "").strip()
+    if not raw:
+        return ""
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(BR_TZ).strftime("%Y-%m-%d")
+    except Exception:
+        return raw[:10]
+
 import browser, details, maps
 from cdp import CDPError, Page
 
@@ -1006,14 +1027,13 @@ class Store:
 
     def count_whatsapp_sent_today(self, owner_user=""):
         owner = (owner_user or "").strip().lower()
-        today_prefix = utc_now()[:10]
+        today_br = br_today_str()
         with self.lock:
-            r = self.db.execute(
-                "SELECT COUNT(*) FROM whatsapp_dispatches "
-                "WHERE owner_user = ? COLLATE NOCASE AND sent_at LIKE ?",
-                (owner, f"{today_prefix}%"),
-            ).fetchone()
-        return int(r[0] or 0) if r else 0
+            rows = self.db.execute(
+                "SELECT sent_at FROM whatsapp_dispatches WHERE owner_user = ? COLLATE NOCASE",
+                (owner,),
+            ).fetchall()
+        return sum(1 for (ts,) in rows if iso_to_br_date(str(ts or "")) == today_br)
 
     def list_whatsapp_sent(self, owner_user=""):
         owner = (owner_user or "").strip().lower()
@@ -1090,20 +1110,16 @@ class Store:
 
     def count_email_sent_today(self, owner_user=""):
         owner = (owner_user or "").strip().lower()
-        today_prefix = utc_now()[:10]
+        today_br = br_today_str()
         with self.lock:
             if owner:
-                r = self.db.execute(
-                    "SELECT COUNT(*) FROM email_dispatches "
-                    "WHERE owner_user = ? COLLATE NOCASE AND sent_at LIKE ?",
-                    (owner, f"{today_prefix}%"),
-                ).fetchone()
+                rows = self.db.execute(
+                    "SELECT sent_at FROM email_dispatches WHERE owner_user = ? COLLATE NOCASE",
+                    (owner,),
+                ).fetchall()
             else:
-                r = self.db.execute(
-                    "SELECT COUNT(*) FROM email_dispatches WHERE sent_at LIKE ?",
-                    (f"{today_prefix}%",),
-                ).fetchone()
-        return int(r[0] or 0) if r else 0
+                rows = self.db.execute("SELECT sent_at FROM email_dispatches").fetchall()
+        return sum(1 for (ts,) in rows if iso_to_br_date(str(ts or "")) == today_br)
 
     def list_email_sent(self, owner_user=""):
         owner = (owner_user or "").strip().lower()
@@ -1905,9 +1921,9 @@ class Store:
                 "FROM ai_usage_logs ORDER BY created_at DESC"
             ).fetchall()
 
-        now_dt = datetime.now(timezone.utc)
+        now_br = datetime.now(BR_TZ)
         day_keys = [
-            (now_dt - timedelta(days=offset)).strftime("%Y-%m-%d")
+            (now_br - timedelta(days=offset)).strftime("%Y-%m-%d")
             for offset in range(max(1, int(days)) - 1, -1, -1)
         ]
         by_day_map = {
@@ -1933,7 +1949,7 @@ class Store:
             tt = int(r[5] or (pt + ct))
             cost = _effective_cost(model_id, pt, ct, r[6])
             created = str(r[7] or "")
-            dk = created[:10]
+            dk = iso_to_br_date(created)
 
             tot_req += 1
             tot_pt += pt
