@@ -13,7 +13,7 @@ stick on "working". Standard library only.
 """
 import concurrent.futures, csv, html, http.client, io, ipaddress, json, math, os, re, socket
 import shutil, sqlite3, tempfile, threading, time, urllib.parse, urllib.request, uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import browser, details, maps
 from cdp import CDPError, Page
@@ -1885,41 +1885,109 @@ class Store:
             self.pg.sync_ai_usage(rec)
         return rec
 
-    def get_ai_usage_summary(self):
+    def get_ai_usage_summary(self, days=14, model_prices=None):
+        prices = model_prices if isinstance(model_prices, dict) else {}
+
+        def _effective_cost(model_id, pt, ct, recorded_cost):
+            c = float(recorded_cost or 0.0)
+            if c > 0:
+                return c
+            info = prices.get(model_id or "")
+            if isinstance(info, dict):
+                return (int(pt or 0) / 1_000_000.0) * float(info.get("prompt_per_m") or 0.0) + (
+                    int(ct or 0) / 1_000_000.0
+                ) * float(info.get("completion_per_m") or 0.0)
+            return 0.0
+
         with self.lock:
-            tot = self.db.execute(
-                "SELECT COUNT(*), COALESCE(SUM(prompt_tokens),0), COALESCE(SUM(completion_tokens),0), "
-                "COALESCE(SUM(total_tokens),0), COALESCE(SUM(cost_usd),0) FROM ai_usage_logs"
-            ).fetchone()
-            rows = self.db.execute(
-                "SELECT owner_user, COUNT(*), COALESCE(SUM(prompt_tokens),0), COALESCE(SUM(completion_tokens),0), "
-                "COALESCE(SUM(total_tokens),0), COALESCE(SUM(cost_usd),0), MAX(created_at) "
-                "FROM ai_usage_logs GROUP BY owner_user ORDER BY SUM(total_tokens) DESC"
-            ).fetchall()
-            recent = self.db.execute(
+            all_rows = self.db.execute(
                 "SELECT owner_user, action, model, prompt_tokens, completion_tokens, total_tokens, cost_usd, created_at "
-                "FROM ai_usage_logs ORDER BY created_at DESC LIMIT 20"
+                "FROM ai_usage_logs ORDER BY created_at DESC"
             ).fetchall()
+
+        now_dt = datetime.now(timezone.utc)
+        day_keys = [
+            (now_dt - timedelta(days=offset)).strftime("%Y-%m-%d")
+            for offset in range(max(1, int(days)) - 1, -1, -1)
+        ]
+        by_day_map = {
+            dk: {
+                "date": dk,
+                "requests": 0,
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "total_tokens": 0,
+                "cost_usd": 0.0,
+            }
+            for dk in day_keys
+        }
+        by_user_map = {}
+        tot_req = tot_pt = tot_ct = tot_tt = 0
+        tot_cost = 0.0
+
+        for r in all_rows:
+            owner = r[0] or "local"
+            model_id = r[2] or ""
+            pt = int(r[3] or 0)
+            ct = int(r[4] or 0)
+            tt = int(r[5] or (pt + ct))
+            cost = _effective_cost(model_id, pt, ct, r[6])
+            created = str(r[7] or "")
+            dk = created[:10]
+
+            tot_req += 1
+            tot_pt += pt
+            tot_ct += ct
+            tot_tt += tt
+            tot_cost += cost
+
+            u = by_user_map.get(owner)
+            if not u:
+                u = {
+                    "owner_user": owner,
+                    "requests": 0,
+                    "prompt_tokens": 0,
+                    "completion_tokens": 0,
+                    "total_tokens": 0,
+                    "cost_usd": 0.0,
+                    "last_used_at": created,
+                }
+                by_user_map[owner] = u
+            u["requests"] += 1
+            u["prompt_tokens"] += pt
+            u["completion_tokens"] += ct
+            u["total_tokens"] += tt
+            u["cost_usd"] += cost
+            if created > u["last_used_at"]:
+                u["last_used_at"] = created
+
+            if dk in by_day_map:
+                d = by_day_map[dk]
+                d["requests"] += 1
+                d["prompt_tokens"] += pt
+                d["completion_tokens"] += ct
+                d["total_tokens"] += tt
+                d["cost_usd"] += cost
+
+        by_user = sorted(by_user_map.values(), key=lambda x: x["total_tokens"], reverse=True)
+        for u in by_user:
+            u["cost_usd"] = round(u["cost_usd"], 6)
+        by_day = []
+        for dk in day_keys:
+            d = by_day_map[dk]
+            d["cost_usd"] = round(d["cost_usd"], 6)
+            by_day.append(d)
+
         return {
             "totals": {
-                "requests": int(tot[0] or 0),
-                "prompt_tokens": int(tot[1] or 0),
-                "completion_tokens": int(tot[2] or 0),
-                "total_tokens": int(tot[3] or 0),
-                "cost_usd": round(float(tot[4] or 0.0), 6),
+                "requests": tot_req,
+                "prompt_tokens": tot_pt,
+                "completion_tokens": tot_ct,
+                "total_tokens": tot_tt,
+                "cost_usd": round(tot_cost, 6),
             },
-            "by_user": [
-                {
-                    "owner_user": r[0] or "local",
-                    "requests": int(r[1] or 0),
-                    "prompt_tokens": int(r[2] or 0),
-                    "completion_tokens": int(r[3] or 0),
-                    "total_tokens": int(r[4] or 0),
-                    "cost_usd": round(float(r[5] or 0.0), 6),
-                    "last_used_at": r[6] or "",
-                }
-                for r in rows
-            ],
+            "by_day": by_day,
+            "by_user": by_user,
             "recent": [
                 {
                     "owner_user": r[0] or "local",
@@ -1928,10 +1996,10 @@ class Store:
                     "prompt_tokens": int(r[3] or 0),
                     "completion_tokens": int(r[4] or 0),
                     "total_tokens": int(r[5] or 0),
-                    "cost_usd": round(float(r[6] or 0.0), 6),
+                    "cost_usd": round(_effective_cost(r[2] or "", r[3], r[4], r[6]), 6),
                     "created_at": r[7] or "",
                 }
-                for r in recent
+                for r in all_rows[:20]
             ],
         }
 

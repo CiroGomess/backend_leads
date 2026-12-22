@@ -498,6 +498,41 @@ def get_models_pricing(api_key="", ttl=1800, timeout=15):
     return _PRICING_CACHE["models"]
 
 
+_FX_CACHE: dict = {"ts": 0.0, "rate": 5.80, "source": "fallback"}
+
+
+def get_usd_brl_rate(ttl=3600, timeout=6):
+    """Retorna a cotação comercial atual de 1 USD em BRL (com cache de 1h)."""
+    import time as _time
+    now = _time.time()
+    if _FX_CACHE["ts"] > 0 and (now - _FX_CACHE["ts"]) < ttl:
+        return {"rate": _FX_CACHE["rate"], "source": _FX_CACHE["source"]}
+
+    sources = (
+        ("https://economia.awesomeapi.com.br/json/last/USD-BRL", "awesomeapi"),
+        ("https://open.er-api.com/v6/latest/USD", "open.er-api"),
+    )
+    for url, label in sources:
+        try:
+            req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "ProspexAI/2.5"})
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8", "replace"))
+            rate = 0.0
+            if label == "awesomeapi" and isinstance(data, dict):
+                bid = (data.get("USDBRL") or {}).get("bid")
+                rate = float(bid or 0.0)
+            elif label == "open.er-api" and isinstance(data, dict):
+                rate = float((data.get("rates") or {}).get("BRL") or 0.0)
+            if 2.0 <= rate <= 15.0:
+                _FX_CACHE["ts"] = now
+                _FX_CACHE["rate"] = round(rate, 4)
+                _FX_CACHE["source"] = label
+                return {"rate": _FX_CACHE["rate"], "source": label}
+        except Exception:
+            continue
+    return {"rate": _FX_CACHE["rate"], "source": _FX_CACHE["source"]}
+
+
 def generate_lead_email(
     api_key,
     model,

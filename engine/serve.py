@@ -1677,14 +1677,17 @@ class Handler(BaseHTTPRequestHandler):
             saved_model = self.server.store.get_setting("ai_model", "")
             model = saved_model or cur_env.get("OPENROUTER_MODEL", "").strip() or getattr(self.server, "openrouter_model", ai_agent.DEFAULT_MODEL)
             credits = ai_agent.get_account_credits(key) if key else {"ok": False, "error": "OPENROUTER_API_KEY não configurada."}
-            usage = self.server.store.get_ai_usage_summary()
             all_prices = ai_agent.get_models_pricing(key)
+            usage = self.server.store.get_ai_usage_summary(days=14, model_prices=all_prices)
+            fx = ai_agent.get_usd_brl_rate()
             return self.reply(200, {
                 "configured": bool(key),
                 "active_model": model,
                 "credits": credits,
                 "usage": usage,
                 "model_prices": all_prices,
+                "usd_brl_rate": fx["rate"],
+                "usd_brl_source": fx["source"],
             })
         if path == "/api/v1/email/status":
             sess = self.current_session()
