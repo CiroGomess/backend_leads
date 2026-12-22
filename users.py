@@ -13,6 +13,7 @@ import re
 import secrets
 import sqlite3
 import threading
+import time
 import uuid
 from datetime import datetime, timezone
 
@@ -49,6 +50,7 @@ class UserStore:
         self.path = os.path.join(folder, "users.db")
         self.pg = pg_sync
         self._lock = threading.Lock()
+        self._last_touch: dict[str, float] = {}
         with self._conn() as c:
             c.execute("""
                 CREATE TABLE IF NOT EXISTS users (
@@ -170,7 +172,35 @@ class UserStore:
         with self._lock, self._conn() as c:
             c.execute("UPDATE users SET last_login = ? WHERE id = ?", (now, row["id"]))
             updated = c.execute("SELECT * FROM users WHERE id = ?", (row["id"],)).fetchone()
-            return self._public(updated), None
+            pub = self._public(updated)
+            self._last_touch[pub["username"].lower()] = time.monotonic()
+        if self.pg:
+            self.pg.sync_user_last_login(pub["id"], now)
+        return pub, None
+
+    def touch_last_login(self, username: str, min_interval_sec: int = 300) -> None:
+        """Atualiza ultimo_acesso (SQLite + PostgreSQL) quando um cliente ativo usa a sessão JWT."""
+        uname = (username or "").strip().lower()
+        if not uname:
+            return
+        mono = time.monotonic()
+        with self._lock:
+            prev = self._last_touch.get(uname, 0.0)
+            if prev and (mono - prev) < min_interval_sec:
+                return
+            with self._conn() as c:
+                row = c.execute(
+                    "SELECT id FROM users WHERE username = ? COLLATE NOCASE AND active = 1",
+                    (uname,),
+                ).fetchone()
+                if not row:
+                    return
+                now = utc_now()
+                c.execute("UPDATE users SET last_login = ? WHERE id = ?", (now, row["id"]))
+                uid = row["id"]
+            self._last_touch[uname] = mono
+        if self.pg:
+            self.pg.sync_user_last_login(uid, now)
 
     def is_active_user(self, username: str) -> dict | None:
         row = self.get_by_username(username)

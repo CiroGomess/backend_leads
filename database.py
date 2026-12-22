@@ -463,26 +463,46 @@ class PostgresSync:
             return
         try:
             conn = self._connect()
+            last_login = (u.get("last_login") or "").strip() or None
             try:
                 with conn:
                     with conn.cursor() as cur:
                         cur.execute(
                             """
-                            INSERT INTO clientes (id, username, nome, email, senha_hash, role, plano, ativo)
-                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                            INSERT INTO clientes (id, username, nome, email, senha_hash, role, plano, ativo, ultimo_acesso)
+                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
                             ON CONFLICT (id) DO UPDATE SET
                                 nome = EXCLUDED.nome,
                                 email = EXCLUDED.email,
                                 plano = EXCLUDED.plano,
-                                ativo = EXCLUDED.ativo
+                                ativo = EXCLUDED.ativo,
+                                ultimo_acesso = COALESCE(EXCLUDED.ultimo_acesso, clientes.ultimo_acesso)
                             """,
                             (u["id"], u["username"], u["name"], u.get("email", ""), password_hash,
-                             u.get("role", "cliente"), u.get("plan", "Starter"), bool(u.get("active", True))),
+                             u.get("role", "cliente"), u.get("plan", "Starter"), bool(u.get("active", True)),
+                             last_login),
                         )
             finally:
                 conn.close()
         except Exception as e:
             self.log(f"aviso sync_user PostgreSQL: {type(e).__name__}")
+
+    def sync_user_last_login(self, uid: str, last_login: str):
+        if not (self.connected and uid and last_login):
+            return
+        try:
+            conn = self._connect()
+            try:
+                with conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            "UPDATE clientes SET ultimo_acesso = %s WHERE id = %s",
+                            (last_login, uid),
+                        )
+            finally:
+                conn.close()
+        except Exception as e:
+            self.log(f"aviso sync_user_last_login PostgreSQL: {type(e).__name__}")
 
     def delete_user(self, uid: str):
         if not self.connected:

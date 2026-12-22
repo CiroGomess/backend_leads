@@ -1350,6 +1350,10 @@ class Handler(BaseHTTPRequestHandler):
             exp_ts = int(sess.get("exp") or 0)
             days_left = max(0, int((exp_ts - time.time()) // 86400)) if exp_ts else getattr(self.server, "jwt_expire_days", 180)
             exp_iso = jobs.datetime.fromtimestamp(exp_ts, jobs.timezone.utc).isoformat(timespec="seconds") if exp_ts else ""
+            if sess.get("role") != "admin":
+                ustore = getattr(self.server, "user_store", None)
+                if ustore:
+                    ustore.touch_last_login(sess["username"])
             return self.reply(200, {
                 "authenticated": True,
                 "auth_enabled": admin_on,
